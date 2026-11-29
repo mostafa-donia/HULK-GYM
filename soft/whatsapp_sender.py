@@ -1,4 +1,5 @@
 from collections import deque
+from ctypes import wintypes
 from subprocess import Popen
 from time import sleep
 import ctypes
@@ -12,6 +13,187 @@ from PIL import Image
 from pyautogui import hotkey, press, write
 from pygetwindow import getAllWindows, getActiveWindow
 from pyperclip import copy, paste
+
+
+def _patch_pyautogui_windows_vk_mapping() -> None:
+    """Repair pyautogui's VK map when imported under a non-Latin keyboard layout (e.g., Arabic)."""
+    try:
+        import pyautogui._pyautogui_win as _pyautogui_win
+    except Exception:
+        return
+
+    mapping = getattr(_pyautogui_win, "keyboardMapping", None)
+    if not isinstance(mapping, dict):
+        return
+
+    for code in range(ord("a"), ord("z") + 1):
+        ch = chr(code)
+        val = mapping.get(ch)
+        if val is None or val < 0:
+            mapping[ch] = ord(ch.upper())
+
+    for code in range(ord("A"), ord("Z") + 1):
+        ch = chr(code)
+        val = mapping.get(ch)
+        if val is None or val < 0:
+            mapping[ch] = 0x100 | ord(ch)
+
+    for code in range(ord("0"), ord("9") + 1):
+        ch = chr(code)
+        val = mapping.get(ch)
+        if val is None or val < 0:
+            mapping[ch] = ord(ch)
+
+
+_patch_pyautogui_windows_vk_mapping()
+
+INPUT_KEYBOARD = 1
+KEYEVENTF_KEYUP = 0x0002
+MAPVK_VK_TO_VSC = 0
+VK_CONTROL = 0x11
+VK_A = 0x41
+VK_C = 0x43
+VK_V = 0x56
+
+_ULONG_PTR = ctypes.c_uint64 if ctypes.sizeof(ctypes.c_void_p) == 8 else ctypes.c_uint32
+
+
+class _MOUSEINPUT(ctypes.Structure):
+    _fields_ = [
+        ("dx", wintypes.LONG),
+        ("dy", wintypes.LONG),
+        ("mouseData", wintypes.DWORD),
+        ("dwFlags", wintypes.DWORD),
+        ("time", wintypes.DWORD),
+        ("dwExtraInfo", _ULONG_PTR),
+    ]
+
+
+class _KEYBDINPUT(ctypes.Structure):
+    _fields_ = [
+        ("wVk", wintypes.WORD),
+        ("wScan", wintypes.WORD),
+        ("dwFlags", wintypes.DWORD),
+        ("time", wintypes.DWORD),
+        ("dwExtraInfo", _ULONG_PTR),
+    ]
+
+
+class _HARDWAREINPUT(ctypes.Structure):
+    _fields_ = [
+        ("uMsg", wintypes.DWORD),
+        ("wParamL", wintypes.WORD),
+        ("wParamH", wintypes.WORD),
+    ]
+
+
+class _INPUT_UNION(ctypes.Union):
+    _fields_ = [
+        ("mi", _MOUSEINPUT),
+        ("ki", _KEYBDINPUT),
+        ("hi", _HARDWAREINPUT),
+    ]
+
+
+class _INPUT(ctypes.Structure):
+    _fields_ = [
+        ("type", wintypes.DWORD),
+        ("union", _INPUT_UNION),
+    ]
+
+
+_user32 = ctypes.WinDLL("user32", use_last_error=True)
+_user32.SendInput.argtypes = (wintypes.UINT, ctypes.POINTER(_INPUT), ctypes.c_int)
+_user32.SendInput.restype = wintypes.UINT
+_user32.MapVirtualKeyW.argtypes = (wintypes.UINT, wintypes.UINT)
+_user32.MapVirtualKeyW.restype = wintypes.UINT
+
+
+def _win32_send_vk(vk_code: int, key_up: bool = False) -> bool:
+    """Send a single layout-independent virtual-key event via Win32 SendInput."""
+    scan = _user32.MapVirtualKeyW(vk_code, MAPVK_VK_TO_VSC)
+    flags = KEYEVENTF_KEYUP if key_up else 0
+    inp = _INPUT(
+        type=INPUT_KEYBOARD,
+        union=_INPUT_UNION(
+            ki=_KEYBDINPUT(
+                wVk=vk_code,
+                wScan=scan,
+                dwFlags=flags,
+                time=0,
+                dwExtraInfo=0,
+            )
+        ),
+    )
+    sent_count = _user32.SendInput(1, ctypes.byref(inp), ctypes.sizeof(_INPUT))
+    if sent_count == 1:
+        return True
+    try:
+        ctypes.windll.user32.keybd_event(vk_code, scan, flags, 0)
+        return True
+    except Exception:
+        return False
+
+
+def win32_send_ctrl_key(
+    vk_code: int,
+    hold_delay_range: tuple = (0.20, 0.35),
+    press_delay_range: tuple = (0.06, 0.12),
+) -> None:
+    """Send a reliable Ctrl+<VK> chord regardless of active Windows keyboard layout."""
+    _win32_send_vk(VK_CONTROL, key_up=False)
+    try:
+        random_delay(*hold_delay_range)
+        _win32_send_vk(vk_code, key_up=False)
+        random_delay(*press_delay_range)
+        _win32_send_vk(vk_code, key_up=True)
+        random_delay(*hold_delay_range)
+    finally:
+        _win32_send_vk(VK_CONTROL, key_up=True)
+
+
+def win32_paste() -> None:
+    """Send layout-independent Ctrl+V."""
+    win32_send_ctrl_key(VK_V, hold_delay_range=(0.20, 0.35), press_delay_range=(0.06, 0.12))
+
+
+def win32_select_all() -> None:
+    """Send layout-independent Ctrl+A."""
+    win32_send_ctrl_key(VK_A, hold_delay_range=(0.08, 0.15), press_delay_range=(0.04, 0.08))
+
+
+def win32_copy() -> None:
+    """Send layout-independent Ctrl+C."""
+    win32_send_ctrl_key(VK_C, hold_delay_range=(0.08, 0.15), press_delay_range=(0.04, 0.08))
+
+
+def copy_text_to_clipboard(text: str) -> None:
+    """Copy Unicode text to Windows clipboard and verify it, falling back to win32clipboard."""
+    try:
+        copy(text)
+        if paste() == text:
+            return
+    except Exception as exc:
+        print(f"[copy_text_to_clipboard] pyperclip attempt failed: {exc}")
+
+    for attempt in range(3):
+        opened = False
+        try:
+            win32clipboard.OpenClipboard()
+            opened = True
+            win32clipboard.EmptyClipboard()
+            win32clipboard.SetClipboardData(win32clipboard.CF_UNICODETEXT, text)
+            return
+        except Exception as exc:
+            print(f"[copy_text_to_clipboard] win32clipboard attempt {attempt + 1}/3 failed: {exc}")
+        finally:
+            if opened:
+                try:
+                    win32clipboard.CloseClipboard()
+                except Exception:
+                    pass
+        sleep(0.15)
+
 
 sent = []
 unsent = []
@@ -83,13 +265,9 @@ def write_message(message: str, char_delay: float = None, use_paste_mode: bool =
 
     if True:
         try:
-            copy(message)
+            copy_text_to_clipboard(message)
             random_delay(3, 5)
-            pyautogui.keyDown('ctrl')
-            random_delay()
-            pyautogui.press('v')
-            random_delay()
-            pyautogui.keyUp('ctrl')
+            win32_paste()
             random_delay(2,3)
             return
         except Exception:
@@ -441,8 +619,8 @@ def whatsupp_ready():
         ensure_whatsapp_window_fullscreen_and_zoom()
         for i in range(1000):
             #copy all
-            hotkey("ctrl", "a")
-            hotkey("ctrl", "c")
+            win32_select_all()
+            win32_copy()
             clipboard_content = paste()
             print(f"Clipboard content: {clipboard_content}")
             days = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday","Yesterday","Today","Tomorrow"]
@@ -491,9 +669,9 @@ def whatsupp_ready():
         ensure_whatsapp_window_fullscreen_and_zoom()
         for i in range(1000):
             #copy all
-            hotkey("ctrl", "a")
+            win32_select_all()
             sleep(0.1)
-            hotkey("ctrl", "c")
+            win32_copy()
             sleep(0.1)
 
             clipboard_content = paste()
@@ -552,7 +730,7 @@ def send_message(phone: str, message: str = "", image: str = None, topic: str = 
     human_move_to(SEARCH_BAR_X, SEARCH_BAR_Y, duration_range=(0.4, 0.8), jitter=15)
     pyautogui.click(SEARCH_BAR_X, SEARCH_BAR_Y)
     random_delay(0.6, 1.2)
-    hotkey("ctrl", "a")
+    win32_select_all()
     random_delay(0.3, 0.6)
     press("backspace")
     random_delay(0.4, 0.8)
@@ -570,19 +748,15 @@ def send_message(phone: str, message: str = "", image: str = None, topic: str = 
         pyautogui.click(CHAT_INPUT_X, CHAT_INPUT_Y)
         random_delay(1.5, 2.5)
 
-        copy(message)
+        copy_text_to_clipboard(message)
         random_delay(1.0, 2.0)
 
         # Click chat typing area once more to ensure focus
         pyautogui.click(CHAT_INPUT_X, CHAT_INPUT_Y)
         random_delay(0.6, 1.2)
 
-        print("[send_message] Pasting message with keyDown/keyUp ctrl+v...")
-        pyautogui.keyDown('ctrl')
-        random_delay(0.25, 0.45)
-        pyautogui.press('v')
-        random_delay(0.25, 0.45)
-        pyautogui.keyUp('ctrl')
+        print("[send_message] Pasting message with layout-independent Win32 Ctrl+V...")
+        win32_paste()
         random_delay(2.0, 3.5)
 
         press("enter")
@@ -594,11 +768,7 @@ def send_message(phone: str, message: str = "", image: str = None, topic: str = 
             random_delay(1.5, 2.5)
             pyautogui.click(CHAT_INPUT_X, CHAT_INPUT_Y)
             random_delay(0.8, 1.5)
-            pyautogui.keyDown('ctrl')
-            random_delay(0.25, 0.45)
-            pyautogui.press('v')
-            random_delay(0.25, 0.45)
-            pyautogui.keyUp('ctrl')
+            win32_paste()
             random_delay(2.5, 4.0)
             press("enter")
             random_delay(1.5, 2.5)
