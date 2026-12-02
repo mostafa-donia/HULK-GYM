@@ -2828,6 +2828,7 @@ class Store:
             f"المدفوع: {money(payment.get('paid_amount', 0))}\n"
             f"المتبقي: {money(payment.get('remaining_amount', 0))}\n"
             f"طريقة الدفع: {payment.get('payment_method', '-')}\n"
+            f"تاريخ الدفع: {display_date(payment.get('created_at', ''))}\n"
             f"بداية الاشتراك: {display_date(payment.get('subscription_start', ''))}\n"
             f"نهاية الاشتراك: {display_date(payment.get('subscription_end', ''))}\n"
             "شكراً لاشتراكك معانا 💪"
@@ -3312,6 +3313,7 @@ class Store:
         save: bool = True,
         paid_amount: str = "",
         remaining_amount: str = "",
+        subscription_start: str = "",
         subscription_end: str = "",
     ) -> Optional[Dict[str, Any]]:
         mobile = normalize_mobile(mobile)
@@ -3353,6 +3355,7 @@ class Store:
             "dedup_key": dedup_key,
             "paid_amount": paid_amount,
             "remaining_amount": remaining_amount,
+            "subscription_start": subscription_start,
             "subscription_end": subscription_end,
         }
         self.whatsapp_messages.append(item_data)
@@ -3400,6 +3403,7 @@ class Store:
             save=save,
             paid_amount=str(money(payment.get("paid_amount", 0))),
             remaining_amount=str(money(payment.get("remaining_amount", 0))),
+            subscription_start=str(payment.get("subscription_start", "")),
             subscription_end=str(payment.get("subscription_end", "")),
         )
 
@@ -4414,7 +4418,7 @@ class ManagerPage(BasePage):
         if pays:
             html += "<table style='width:100%; border-collapse:collapse; direction:rtl; font-size:13px; text-align:right;'>"
             html += "<tr style='background:#182633; color:#A8B3BC; border-bottom:1px solid #23303B;'>"
-            html += "<th style='padding:8px;'>الفاتورة</th><th style='padding:8px;'>الاسم</th><th style='padding:8px;'>الموبايل</th><th style='padding:8px;'>نوع العملية</th><th style='padding:8px;'>الخطة</th><th style='padding:8px;'>طريقة الدفع</th><th style='padding:8px;'>المدفوع</th><th style='padding:8px;'>المتبقي</th><th style='padding:8px;'>التاريخ والوقت</th>"
+            html += "<th style='padding:8px;'>الفاتورة</th><th style='padding:8px;'>الاسم</th><th style='padding:8px;'>الموبايل</th><th style='padding:8px;'>نوع العملية</th><th style='padding:8px;'>الخطة</th><th style='padding:8px;'>طريقة الدفع</th><th style='padding:8px;'>المدفوع</th><th style='padding:8px;'>المتبقي</th><th style='padding:8px;'>تاريخ الدفع</th><th style='padding:8px;'>بداية الاشتراك</th><th style='padding:8px;'>نهاية الاشتراك</th>"
             html += "</tr>"
             for p in pays:
                 op_title = operation_ar(str(p.get("operation_type", "")))
@@ -4426,10 +4430,12 @@ class ManagerPage(BasePage):
                 paid = money(p.get("paid_amount", 0))
                 rem = money(p.get("remaining_amount", 0))
                 dt = str(p.get("created_at", "-"))[:16]
+                sub_start = display_date(p.get("subscription_start", ""))
+                sub_end = display_date(p.get("subscription_end", ""))
                 html += "<tr style='border-bottom:1px solid #1c2a38;'>"
-                html += f"<td style='padding:6px; color:#FFFFFF;'>{inv}</td><td>{nm}</td><td>{mob}</td><td>{op_title}</td><td>{plan}</td><td style='color:#33CCFF;'>{pmeth}</td><td style='color:#B7F56D; font-weight:bold;'>{paid}</td><td style='color:#FFB8B8;'>{rem}</td><td>{dt}</td>"
+                html += f"<td style='padding:6px; color:#FFFFFF;'>{inv}</td><td>{nm}</td><td>{mob}</td><td>{op_title}</td><td>{plan}</td><td style='color:#33CCFF;'>{pmeth}</td><td style='color:#B7F56D; font-weight:bold;'>{paid}</td><td style='color:#FFB8B8;'>{rem}</td><td>{dt}</td><td>{sub_start}</td><td>{sub_end}</td>"
                 html += "</tr>"
-            html += f"<tr style='background:#13222f; font-weight:bold;'><td colspan='6' style='padding:8px; text-align:center;'>إجمالي الإيرادات المحصلة</td><td style='color:#B7F56D; padding:8px;'>{money(stats['total_collected'])}</td><td style='color:#FFB8B8; padding:8px;'>{money(stats['period_receivables_generated'])}</td><td></td></tr>"
+            html += f"<tr style='background:#13222f; font-weight:bold;'><td colspan='6' style='padding:8px; text-align:center;'>إجمالي الإيرادات المحصلة</td><td style='color:#B7F56D; padding:8px;'>{money(stats['total_collected'])}</td><td style='color:#FFB8B8; padding:8px;'>{money(stats['period_receivables_generated'])}</td><td colspan='3'></td></tr>"
             html += "</table>"
         else:
             html += "<div style='color:#758A99; font-size:13px; text-align:right;'>لا توجد عمليات أو فواتير مسجلة في هذه الفترة.</div>"
@@ -4769,7 +4775,7 @@ class MemberDetailsPage(BasePage):
         self.subscription_label.setText(f"الاشتراك\n{member.get('last_subscription_type', '-')}")
 
         history = member.get("subscriptions_history", [])
-        headers = ["الفاتورة", "نوع العملية", "الاشتراك", "المدفوع", "المتبقي", "التاريخ", "البداية", "النهاية"]
+        headers = ["الفاتورة", "نوع العملية", "الاشتراك", "المدفوع", "المتبقي", "تاريخ الدفع", "بداية الاشتراك", "نهاية الاشتراك"]
         self.history_table.setColumnCount(len(headers))
         self.history_table.setHorizontalHeaderLabels(headers)
         self.history_table.setRowCount(len(history))
@@ -5859,7 +5865,7 @@ class PaymentsPage(BasePage):
         rows = self.store.filtered_payments(self.search.text() if hasattr(self, "search") else "")
         rows = sorted(rows, key=payment_sort_key, reverse=True)
         self.count_lbl.setText(f"{len(rows)} دفعة")
-        headers = ["الفاتورة", "نوع العملية", "الاسم", "الموبايل", "الاشتراك", "المبلغ", "متبقي", "الدفع", "البداية", "النهاية", "الحالة"]
+        headers = ["الفاتورة", "نوع العملية", "الاسم", "الموبايل", "الاشتراك", "المبلغ", "متبقي", "طريقة الدفع", "تاريخ الدفع", "بداية الاشتراك", "نهاية الاشتراك", "الحالة"]
         self.table.setUpdatesEnabled(False)
         self.table.setColumnCount(len(headers))
         self.table.setHorizontalHeaderLabels(headers)
@@ -5876,6 +5882,7 @@ class PaymentsPage(BasePage):
                 money(p.get("paid_amount", 0)),
                 money(p.get("remaining_amount", 0)),
                 p.get("payment_method", ""),
+                display_date(p.get("created_at", "")),
                 display_date(p.get("subscription_start", "")),
                 display_date(p.get("subscription_end", "")),
                 status_ar(str(p.get("status", ""))),
@@ -6510,7 +6517,7 @@ class SettingsPage(BasePage):
             "general": "المتاحة: {name}",
             "reminder_1": "المتاحة: {name}, {end_date}",
             "reminder_3": "المتاحة: {name}, {end_date}",
-            "receipt": "المتاحة: {name}, {date}, {amount_paid}, {remaining_amount}",
+            "receipt": "المتاحة: {name}, {date}, {start_date}, {end_date}, {amount_paid}, {remaining_amount}",
             "expired": "المتاحة: {name}, {end_date}"
         }
         
@@ -9128,10 +9135,15 @@ class WhatsAppSendThread(QThread):
         # Extract context data for each message (name, dates, amounts, etc.)
         contexts = []
         for msg in self.messages:
+            raw_start = str(msg.get("subscription_start", "")).strip()
+            raw_end = str(msg.get("subscription_end", "")).strip()
+            raw_date = str(msg.get("created_at", "")).split()[0] if str(msg.get("created_at", "")).strip() else ""
             context = {
                 "name": str(msg.get("recipient_name", "")),
-                "date": str(msg.get("created_at", "")).split()[0],  # Extract just the date part
-                "end_date": str(msg.get("subscription_end", "")),
+                "date": raw_date,
+                "payment_date": display_date(raw_date) if raw_date else "",
+                "start_date": display_date(raw_start) if raw_start else "",
+                "end_date": raw_end,
                 "amount_paid": str(msg.get("paid_amount", "")),
                 "remaining_amount": str(msg.get("remaining_amount", "")),
             }

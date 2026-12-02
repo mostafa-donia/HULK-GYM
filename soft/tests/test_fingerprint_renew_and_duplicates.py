@@ -208,6 +208,36 @@ class TestMultiFingerprintRenewAndDuplicates(unittest.TestCase):
         self.assertEqual(kept["total_paid"], 700.0)
         self.assertTrue(all(p["member_id"] == "MEM-00002" for p in self.store.payments))
 
+    def test_receipt_message_and_queue_include_payment_start_and_end_dates(self):
+        self.store.members = [
+            {"member_id": "MEM-00001", "name": "خالد حسن", "mobile": "01055556666"}
+        ]
+        self.store.google_contacts_synced_numbers = ["01055556666"]
+        payment = {
+            "invoice_no": "INV-00099",
+            "operation_type": "renewal",
+            "name": "خالد حسن",
+            "mobile": "01055556666",
+            "subscription_type": "شهري شامل - كل يوم",
+            "paid_amount": 400.0,
+            "remaining_amount": 0.0,
+            "payment_method": "نقدي",
+            "created_at": "2026-12-02 15:30:00",
+            "subscription_start": "2026-12-05",
+            "subscription_end": "2027-01-04",
+        }
+
+        msg_text = self.store.build_receipt_message(payment)
+        self.assertIn("تاريخ الدفع: 02/12/2026", msg_text)
+        self.assertIn("بداية الاشتراك: 05/12/2026", msg_text)
+        self.assertIn("نهاية الاشتراك: 04/01/2027", msg_text)
+
+        queued = self.store.queue_receipt(payment, save=False)
+        self.assertIsNotNone(queued)
+        self.assertEqual(queued["subscription_start"], "2026-12-05")
+        self.assertEqual(queued["subscription_end"], "2027-01-04")
+        self.assertIn("تاريخ الدفع: 02/12/2026", queued["message"])
+
 
 if __name__ == "__main__":
     unittest.main()
