@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import calendar
 import ctypes
+import difflib
 import faulthandler
 import hashlib
 import json
@@ -255,6 +256,84 @@ def normalize_name(value: str) -> str:
     s = s.replace('ى', 'ي')
     s = re.sub(r'\s+', ' ', s)
     return s.strip()
+
+
+def _parse_valid_fp_id(value: Any) -> Optional[int]:
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, str):
+        stripped = value.strip()
+        if not stripped or stripped.lower() in ("none", "null", "false"):
+            return None
+        value = stripped
+    try:
+        fp_int = int(value)
+    except (TypeError, ValueError):
+        return None
+    if 1 <= fp_int <= 1000:
+        return fp_int
+    return None
+
+
+def get_member_fingerprint_ids(member: Optional[Dict[str, Any]]) -> List[int]:
+    """Return deduplicated valid fingerprint IDs (1..1000) from fingerprint_ids and legacy fingerprint_id."""
+    if not member or not isinstance(member, dict):
+        return []
+    result: List[int] = []
+    seen = set()
+    raw_list = member.get("fingerprint_ids")
+    if isinstance(raw_list, list):
+        for item in raw_list:
+            fp_int = _parse_valid_fp_id(item)
+            if fp_int is not None and fp_int not in seen:
+                seen.add(fp_int)
+                result.append(fp_int)
+    legacy = _parse_valid_fp_id(member.get("fingerprint_id"))
+    if legacy is not None and legacy not in seen:
+        seen.add(legacy)
+        result.append(legacy)
+    return result
+
+
+def set_member_fingerprint_ids(member: Dict[str, Any], fp_ids: List[int]) -> List[int]:
+    """Normalize and store multiple fingerprint IDs while keeping legacy fingerprint_id in sync."""
+    cleaned: List[int] = []
+    seen = set()
+    for item in fp_ids or []:
+        fp_int = _parse_valid_fp_id(item)
+        if fp_int is not None and fp_int not in seen:
+            seen.add(fp_int)
+            cleaned.append(fp_int)
+    member["fingerprint_ids"] = cleaned
+    member["fingerprint_id"] = cleaned[0] if cleaned else ""
+    return cleaned
+
+
+def add_member_fingerprint_id(member: Dict[str, Any], fp_id: int) -> List[int]:
+    """Append a valid fingerprint ID to member without overwriting existing fingerprints."""
+    fp_int = _parse_valid_fp_id(fp_id)
+    current = get_member_fingerprint_ids(member)
+    if fp_int is not None and fp_int not in current:
+        current.append(fp_int)
+    return set_member_fingerprint_ids(member, current)
+
+
+def remove_member_fingerprint_id(member: Dict[str, Any], fp_id: int) -> List[int]:
+    """Remove a specific fingerprint ID from member."""
+    fp_int = _parse_valid_fp_id(fp_id)
+    current = [x for x in get_member_fingerprint_ids(member) if x != fp_int]
+    return set_member_fingerprint_ids(member, current)
+
+
+def member_has_fingerprint(member: Optional[Dict[str, Any]]) -> bool:
+    """Return True if the member has at least one valid enrolled fingerprint ID."""
+    return bool(get_member_fingerprint_ids(member))
+
+
+def format_member_fingerprints(member: Optional[Dict[str, Any]]) -> str:
+    """Format a member's enrolled fingerprint IDs for display."""
+    ids = get_member_fingerprint_ids(member)
+    return ", ".join(str(x) for x in ids) if ids else "غير مسجلة"
 
 
 def normalize_clock_time(value: str) -> str:
@@ -896,8 +975,82 @@ class Store:
             self.save_google_contacts_synced_numbers()
         self._bootstrap_sent_history_from_existing_messages(save=True)
         self._deduplicate_payments()
+        self.reconcile_payments_with_members(save=True)
         self.rollover_whatsapp_messages_if_needed()
         self.refresh_statuses(save=False)
+
+    def reconcile_payments_with_members(self, save: bool = True) -> int:
+        """Ensure every member payment is reflected in subscriptions_history and latest active status."""
+        members_by_id = {
+            str(m.get("member_id", "")).strip(): m
+            for m in self.members
+            if str(m.get("member_id", "")).strip()
+        }
+        repaired = 0
+        for p in self.payments:
+            op = str(p.get("operation_type", "")).strip()
+            if op not in ("new_subscription", "renewal", "remaining_payment"):
+                continue
+            mid = str(p.get("member_id", "")).strip()
+            member = members_by_id.get(mid)
+            if member is None:
+                continue
+            history = member.setdefault("subscriptions_history", [])
+            inv = str(p.get("invoice_no", "")).strip()
+            pid = str(p.get("payment_id", "")).strip()
+            already = any(
+                (inv and str(h.get("invoice_no", "")).strip() == inv)
+                or (pid and str(h.get("payment_id", "")).strip() == pid)
+                for h in history
+            )
+            member_changed = False
+            if not already:
+                history.append(
+                    {
+                        "payment_id": p.get("payment_id", ""),
+                        "invoice_no": p.get("invoice_no", ""),
+                        "operation_type": op or "new_subscription",
+                        "subscription_start": p.get("subscription_start", ""),
+                        "subscription_end": p.get("subscription_end", ""),
+                        "subscription_type": p.get("subscription_type", ""),
+                        "plan_price": float(p.get("plan_price", 0) or 0),
+                        "paid_amount": float(p.get("paid_amount", 0) or 0),
+                        "remaining_amount": float(p.get("remaining_amount", 0) or 0),
+                        "payment_method": p.get("payment_method", ""),
+                        "created_at": p.get("created_at", ""),
+                    }
+                )
+                member_changed = True
+
+            p_end = str(p.get("subscription_end", "")).strip()
+            m_end = str(member.get("last_subscription_end", "")).strip()
+            is_newer_end = False
+            if p_end:
+                if not m_end:
+                    is_newer_end = True
+                else:
+                    try:
+                        is_newer_end = parse_date(p_end) >= parse_date(m_end) and norm_dt(p.get("created_at")) >= norm_dt(member.get("last_payment_date"))
+                    except Exception:
+                        is_newer_end = False
+
+            if is_newer_end:
+                member["last_subscription_start"] = p.get("subscription_start", "")
+                member["last_subscription_end"] = p_end
+                member["last_subscription_type"] = p.get("subscription_type", "")
+                member["last_payment_date"] = p.get("created_at", "") or member.get("last_payment_date", "")
+                member["current_status"] = status_en_from_dates(p_end)
+                member["updated_at"] = p.get("updated_at") or p.get("created_at") or member.get("updated_at", "")
+                member_changed = True
+
+            if member_changed:
+                member["total_paid"] = sum(float(h.get("paid_amount", 0) or 0) for h in history)
+                repaired += 1
+
+        if repaired and save:
+            debug_log(f"reconcile_payments_with_members: repaired {repaired} member records")
+            self.save_members(push_to_esp=False)
+        return repaired
 
     def _deduplicate_payments(self) -> bool:
         seen = {}
@@ -1391,14 +1544,15 @@ class Store:
         member = next((m for m in self.members if m.get("member_id") == member_id), None)
         if member is None:
             return
-        fingerprint_id = member.get("fingerprint_id")
-        if fingerprint_id not in (None, ""):
+        fp_ids = get_member_fingerprint_ids(member)
+        if fp_ids:
             if not esp_client.is_enabled(self.settings):
                 raise ValueError("لا يمكن حذف العضو قبل تفعيل الاتصال بجهاز ESP وحذف بصمته.")
-            result = esp_client.delete_fingerprint(self.settings, fingerprint_id)
-            if result.get("success") is not True:
-                error = result.get("error", result.get("error_detail", "فشل حذف البصمة من جهاز ESP"))
-                raise ValueError(f"لم يتم حذف العضو لأن جهاز ESP لم يؤكد حذف البصمة: {error}")
+            for fp_id in fp_ids:
+                result = esp_client.delete_fingerprint(self.settings, fp_id)
+                if result.get("success") is not True:
+                    error = result.get("error", result.get("error_detail", "فشل حذف البصمة من جهاز ESP"))
+                    raise ValueError(f"لم يتم حذف العضو لأن جهاز ESP لم يؤكد حذف البصمة {fp_id}: {error}")
         self.members = [m for m in self.members if m.get("member_id") != member_id]
         self.save_members()
 
@@ -1858,8 +2012,7 @@ class Store:
         ordered so the oldest expired member comes first (earliest last_subscription_end)."""
         candidates: List[Tuple[date, str, Dict[str, Any]]] = []
         for m in self.members:
-            fp_id = str(m.get("fingerprint_id", "")).strip()
-            if not fp_id or fp_id in ("0", "None", "-1"):
+            if not member_has_fingerprint(m):
                 continue
             if str(m.get("current_status", "expired")) != "expired":
                 continue
@@ -1878,25 +2031,24 @@ class Store:
         return candidates[0][2]
 
     def evict_oldest_expired_fingerprint(self) -> Optional[Dict[str, Any]]:
-        """Evict the oldest expired member's fingerprint to free up a slot in ESP/R307.
+        """Evict the oldest expired member's fingerprint(s) to free up slots in ESP/R307.
         Returns the evicted member dict, or None if no expired member has a fingerprint."""
         victim = self.find_oldest_expired_member_with_fingerprint()
         if victim is None:
             return None
-        fp_id_raw = victim.get("fingerprint_id")
-        try:
-            fp_id = int(fp_id_raw)
-        except (TypeError, ValueError):
-            victim["fingerprint_id"] = ""
+        fp_ids = get_member_fingerprint_ids(victim)
+        if not fp_ids:
+            set_member_fingerprint_ids(victim, [])
             self.save_members(push_to_esp=False)
             return victim
-        debug_log(f"evict_oldest_expired_fingerprint: evicting member {victim.get('member_id')} fp_id={fp_id}")
-        try:
-            del_res = esp_client.delete_fingerprint(self.settings, fp_id)
-            debug_log(f"evict_oldest_expired_fingerprint: ESP delete result={del_res}")
-        except Exception as exc:
-            debug_log(f"evict_oldest_expired_fingerprint: ESP delete exception={exc}")
-        victim["fingerprint_id"] = ""
+        debug_log(f"evict_oldest_expired_fingerprint: evicting member {victim.get('member_id')} fp_ids={fp_ids}")
+        for fp_id in fp_ids:
+            try:
+                del_res = esp_client.delete_fingerprint(self.settings, fp_id)
+                debug_log(f"evict_oldest_expired_fingerprint: ESP delete fp_id={fp_id} result={del_res}")
+            except Exception as exc:
+                debug_log(f"evict_oldest_expired_fingerprint: ESP delete fp_id={fp_id} exception={exc}")
+        set_member_fingerprint_ids(victim, [])
         victim["updated_at"] = now_str()
         self.save_members(push_to_esp=False)
         return victim
@@ -1904,23 +2056,28 @@ class Store:
     def esp_members_payload(self) -> Dict[str, Any]:
         """Build the minimal {member_id: {fingerprint_id, allowed}} payload for POST /members.
 
-        Only enrolled members (fingerprint_id set) are included - a member with no
-        fingerprint can't match on the ESP anyway. No names/mobiles/payment data ever go here.
+        Supports multiple fingerprints per member using keys ``MEM-00001``, ``MEM-00001#2``, ...
+        while maintaining full compatibility with ESP32 firmware and esp_client validation.
         """
         payload: Dict[str, Any] = {}
+        used_fp_ids = set()
         for member in self.members:
-            member_id = str(member.get("member_id", ""))
-            fingerprint_id = member.get("fingerprint_id")
-            if not member_id or fingerprint_id in (None, ""):
+            member_id = str(member.get("member_id", "")).strip()
+            if not member_id:
                 continue
-            try:
-                fingerprint_id = int(fingerprint_id)
-            except (TypeError, ValueError):
+            fp_ids = get_member_fingerprint_ids(member)
+            if not fp_ids:
                 continue
-            payload[member_id] = {
-                "fingerprint_id": fingerprint_id,
-                "allowed": str(member.get("current_status", "")) == "active",
-            }
+            allowed = str(member.get("current_status", "")) == "active"
+            for idx, fp_id in enumerate(fp_ids):
+                if fp_id in used_fp_ids or len(payload) >= 1000:
+                    continue
+                used_fp_ids.add(fp_id)
+                key = member_id if idx == 0 else f"{member_id}#{idx + 1}"
+                payload[key] = {
+                    "fingerprint_id": fp_id,
+                    "allowed": allowed,
+                }
         return payload
 
     def sync_members_to_esp(self) -> Dict[str, Any]:
@@ -1983,6 +2140,12 @@ class Store:
                 highest = max(highest, int(m.group(1)))
         return f"{prefix}-{highest + 1:05d}"
 
+    def find_member_by_id(self, member_id: str) -> Optional[Dict[str, Any]]:
+        target = str(member_id or "").strip()
+        if not target:
+            return None
+        return next((m for m in self.members if str(m.get("member_id", "")).strip() == target), None)
+
     def find_member_by_mobile(self, mobile: str) -> Optional[Dict[str, Any]]:
         n = normalize_mobile(mobile)
         for member in self.members:
@@ -2014,6 +2177,166 @@ class Store:
             if normalize_name(str(member.get("name", ""))) == norm_n and normalize_mobile(str(member.get("mobile", ""))) == norm_m:
                 return member
         return None
+
+    def find_duplicate_member_groups(self) -> List[Dict[str, Any]]:
+        """Group members that share the same phone, same name, or similar name/phone."""
+        n = len(self.members)
+        if n < 2:
+            return []
+
+        parent = list(range(n))
+
+        def find_root(x: int) -> int:
+            while parent[x] != x:
+                parent[x] = parent[parent[x]]
+                x = parent[x]
+            return x
+
+        def union(x: int, y: int) -> None:
+            rx, ry = find_root(x), find_root(y)
+            if rx != ry:
+                parent[ry] = rx
+
+        norm_names = [normalize_name(str(m.get("name", ""))) for m in self.members]
+        norm_mobiles = [normalize_mobile(str(m.get("mobile", ""))) for m in self.members]
+        pair_reasons: Dict[Tuple[int, int], set] = {}
+
+        for i in range(n):
+            ni, mi = norm_names[i], norm_mobiles[i]
+            for j in range(i + 1, n):
+                nj, mj = norm_names[j], norm_mobiles[j]
+                reasons = set()
+                if mi and mj:
+                    if mi == mj:
+                        reasons.add("نفس رقم الموبايل")
+                    elif len(mi) >= 9 and len(mj) >= 9:
+                        if mi[-8:] == mj[-8:] or difflib.SequenceMatcher(None, mi, mj).ratio() >= 0.88:
+                            reasons.add("رقم موبايل متشابه")
+                if ni and nj:
+                    if ni == nj:
+                        reasons.add("نفس الاسم")
+                    elif len(ni) >= 4 and len(nj) >= 4:
+                        if difflib.SequenceMatcher(None, ni, nj).ratio() >= 0.80:
+                            reasons.add("اسم متشابه")
+                if reasons:
+                    union(i, j)
+                    pair_reasons[(i, j)] = reasons
+
+        clusters: Dict[int, List[int]] = {}
+        for idx in range(n):
+            root = find_root(idx)
+            clusters.setdefault(root, []).append(idx)
+
+        groups: List[Dict[str, Any]] = []
+        for root, indices in clusters.items():
+            if len(indices) < 2:
+                continue
+            group_reasons = set()
+            idx_set = set(indices)
+            for (a, b), rset in pair_reasons.items():
+                if a in idx_set and b in idx_set:
+                    group_reasons.update(rset)
+            groups.append(
+                {
+                    "reasons": sorted(group_reasons),
+                    "members": [self.members[idx] for idx in indices],
+                }
+            )
+        return groups
+
+    def remove_duplicate_members(
+        self,
+        remove_ids: List[str],
+        merge_map: Optional[Dict[str, str]] = None,
+    ) -> Dict[str, int]:
+        """Remove selected duplicate members, optionally merging payments/history/fingerprints into kept members."""
+        remove_set = {str(mid).strip() for mid in remove_ids if str(mid).strip()}
+        if not remove_set:
+            return {"removed": 0, "merged": 0}
+
+        merge_map = merge_map or {}
+        removed_count = 0
+        merged_count = 0
+        members_by_id = {
+            str(m.get("member_id", "")).strip(): m
+            for m in self.members
+            if str(m.get("member_id", "")).strip()
+        }
+
+        for rem_id in list(remove_set):
+            rem_member = members_by_id.get(rem_id)
+            if rem_member is None:
+                continue
+            keep_id = str(merge_map.get(rem_id, "")).strip()
+            keep_member = members_by_id.get(keep_id) if keep_id and keep_id not in remove_set else None
+
+            if keep_member is not None and keep_member is not rem_member:
+                merged_count += 1
+                # Transfer payments belonging to rem_id onto keep_id
+                for p in self.payments:
+                    if str(p.get("member_id", "")).strip() == rem_id:
+                        p["member_id"] = keep_id
+
+                # Merge missing subscription history entries
+                keep_hist = keep_member.setdefault("subscriptions_history", [])
+                seen_inv = {str(h.get("invoice_no", "")).strip() for h in keep_hist if str(h.get("invoice_no", "")).strip()}
+                seen_pid = {str(h.get("payment_id", "")).strip() for h in keep_hist if str(h.get("payment_id", "")).strip()}
+                for entry in rem_member.get("subscriptions_history", []):
+                    inv = str(entry.get("invoice_no", "")).strip()
+                    pid = str(entry.get("payment_id", "")).strip()
+                    if (inv and inv in seen_inv) or (pid and pid in seen_pid):
+                        continue
+                    keep_hist.append(dict(entry))
+                    if inv:
+                        seen_inv.add(inv)
+                    if pid:
+                        seen_pid.add(pid)
+                keep_hist.sort(key=lambda h: norm_dt(h.get("created_at")))
+
+                # Transfer all fingerprints to kept member without deleting them from ESP
+                for fp_id in get_member_fingerprint_ids(rem_member):
+                    add_member_fingerprint_id(keep_member, fp_id)
+
+                # Keep newest active subscription dates/type
+                rem_end = str(rem_member.get("last_subscription_end", "")).strip()
+                keep_end = str(keep_member.get("last_subscription_end", "")).strip()
+                use_rem_sub = False
+                if rem_end:
+                    if not keep_end:
+                        use_rem_sub = True
+                    else:
+                        try:
+                            use_rem_sub = parse_date(rem_end) > parse_date(keep_end)
+                        except Exception:
+                            use_rem_sub = False
+                if use_rem_sub:
+                    keep_member["last_subscription_start"] = rem_member.get("last_subscription_start", "")
+                    keep_member["last_subscription_end"] = rem_end
+                    keep_member["last_subscription_type"] = rem_member.get("last_subscription_type", "")
+                    keep_member["current_paid"] = rem_member.get("current_paid", keep_member.get("current_paid", 0))
+                    keep_member["current_remaining"] = rem_member.get("current_remaining", keep_member.get("current_remaining", 0))
+                    keep_member["last_payment_date"] = rem_member.get("last_payment_date", keep_member.get("last_payment_date", ""))
+
+                keep_member["total_paid"] = sum(float(h.get("paid_amount", 0) or 0) for h in keep_hist)
+                keep_member["updated_at"] = now_str()
+            else:
+                # Not merging into another member: remove orphaned fingerprints from ESP if connected
+                if esp_client.is_enabled(self.settings) and self.esp_command_allowed():
+                    for fp_id in get_member_fingerprint_ids(rem_member):
+                        try:
+                            esp_client.delete_fingerprint(self.settings, fp_id)
+                        except Exception:
+                            pass
+
+            removed_count += 1
+
+        if removed_count:
+            self.members = [m for m in self.members if str(m.get("member_id", "")).strip() not in remove_set]
+            self.refresh_statuses(save=False)
+            self.save_payments()
+            self.save_members(push_to_esp=True)
+
+        return {"removed": removed_count, "merged": merged_count}
 
     def plan_by_name(self, name: str) -> Dict[str, Any]:
         for p in self.settings.get("plans", []):
@@ -3572,8 +3895,8 @@ class BasePage(QWidget):
                 if reset_members == QMessageBox.Yes:
                     cleared_count = 0
                     for m in self.store.members:
-                        if m.get("fingerprint_id"):
-                            m["fingerprint_id"] = ""
+                        if member_has_fingerprint(m) or m.get("fingerprint_id") or m.get("fingerprint_ids"):
+                            set_member_fingerprint_ids(m, [])
                             cleared_count += 1
                     self.store.save_members(push_to_esp=False)
                     self.store.member_permissions = {}
@@ -3716,7 +4039,7 @@ class MembersTablePage(BasePage):
                 display_date(m.get("last_subscription_end", "")),
                 subscription_days_text(str(m.get("last_subscription_end", ""))),
                 status_ar(str(m.get("current_status", "expired"))),
-                str(m.get("fingerprint_id", "")) or "غير مسجلة",
+                format_member_fingerprints(m),
             ]
             if self.page_filter == "expired":
                 values.extend([display_date(m.get("follow_up_date", "")), m.get("notes", "")])
@@ -4436,8 +4759,9 @@ class MemberDetailsPage(BasePage):
         self.summary_fields["last_payment"].setText(str(member.get("last_payment_date", "-")))
         self.summary_fields["follow_up"].setText(display_date(member.get("follow_up_date", "")) or "-")
         self.summary_fields["notes"].setText(str(member.get("notes", "-")) or "-")
-        has_fingerprint = str(member.get("fingerprint_id", "")).strip() != ""
-        self.enroll_fingerprint_btn.setEnabled(not has_fingerprint)
+        has_fingerprint = member_has_fingerprint(member)
+        self.enroll_fingerprint_btn.setEnabled(True)
+        self.enroll_fingerprint_btn.setText("إضافة بصمة أخرى" if has_fingerprint else "تسجيل البصمة")
         self.delete_fingerprint_btn.setEnabled(has_fingerprint)
         self.renew_sub_btn.setEnabled(True)
         self.paid_label.setText(f"المدفوع\n{money(member.get('current_paid', 0))}")
@@ -4484,18 +4808,22 @@ class MemberDetailsPage(BasePage):
     def enroll_fingerprint(self) -> None:
         if not self.member:
             return
-        if str(self.member.get("fingerprint_id", "")).strip():
-            return
+        existing_ids = get_member_fingerprint_ids(self.member)
+        prompt = (
+            f"العضو {self.member.get('name', '')} لديه البصمات الحالية: {', '.join(str(x) for x in existing_ids)}.\n"
+            "هل تريد تسجيل بصمة إضافية جديدة له؟\nسيطلب الجهاز وضع الإصبع مرتين."
+            if existing_ids
+            else f"هل تريد بدء تسجيل بصمة {self.member.get('name', '')}؟\nسيطلب الجهاز وضع الإصبع مرتين."
+        )
         reply = QMessageBox.question(
             self,
             "تأكيد تسجيل البصمة",
-            f"هل تريد بدء تسجيل بصمة {self.member.get('name', '')}؟\n"
-            "سيطلب الجهاز وضع الإصبع مرتين.",
+            prompt,
             QMessageBox.Yes | QMessageBox.No,
             QMessageBox.No,
         )
         if reply == QMessageBox.Yes:
-            start_fingerprint_enrollment(self, self.store, self.member)
+            start_fingerprint_enrollment(self, self.store, self.member, allow_additional=True)
 
     def sync_esp(self) -> None:
         start_members_sync(self, self.store)
@@ -4507,13 +4835,36 @@ class MemberDetailsPage(BasePage):
     def delete_fingerprint(self) -> None:
         if not self.member:
             return
-        fingerprint_id = self.member.get("fingerprint_id")
-        if fingerprint_id in (None, ""):
+        fp_ids = get_member_fingerprint_ids(self.member)
+        if not fp_ids:
             return
+        if len(fp_ids) == 1:
+            target_fps = [fp_ids[0]]
+            confirm_text = f"هل تريد حذف البصمة رقم {fp_ids[0]} من جهاز ESP؟"
+        else:
+            options = [f"بصمة #{fid}" for fid in fp_ids] + ["حذف جميع البصمات"]
+            chosen, ok = QInputDialog.getItem(
+                self,
+                "اختيار البصمة للحذف",
+                f"العضو لديه {len(fp_ids)} بصمات ({', '.join(str(x) for x in fp_ids)}).\nاختر البصمة المراد حذفها:",
+                options,
+                0,
+                False,
+            )
+            if not ok:
+                return
+            if chosen == "حذف جميع البصمات":
+                target_fps = list(fp_ids)
+                confirm_text = f"هل تريد حذف جميع بصمات العضو ({', '.join(str(x) for x in fp_ids)}) من جهاز ESP؟"
+            else:
+                target_id = int(chosen.replace("بصمة #", "").strip())
+                target_fps = [target_id]
+                confirm_text = f"هل تريد حذف البصمة رقم {target_id} من جهاز ESP؟"
+
         reply = QMessageBox.question(
             self,
             "تأكيد حذف البصمة",
-            f"هل تريد حذف البصمة رقم {fingerprint_id} من جهاز ESP؟",
+            confirm_text,
             QMessageBox.Yes | QMessageBox.No,
             QMessageBox.No,
         )
@@ -4524,23 +4875,34 @@ class MemberDetailsPage(BasePage):
             return
 
         self.delete_fingerprint_btn.setEnabled(False)
-        thread = ESPOperationThread("delete", self.store.settings, fingerprint_id=fingerprint_id)
-        self._delete_fingerprint_thread = thread
+        pending_fps = list(target_fps)
 
-        def finished(result: Dict[str, Any]) -> None:
-            self.delete_fingerprint_btn.setEnabled(True)
-            if not result.get("success"):
-                error = result.get("error", result.get("error_detail", "delete_failed"))
-                QMessageBox.warning(self, "فشل حذف البصمة", f"DELETE FAILED: {error}")
+        def delete_next() -> None:
+            if not pending_fps:
+                self.delete_fingerprint_btn.setEnabled(True)
+                self.member["updated_at"] = now_str()
+                self.store.save_members(push_to_esp=False)
+                start_members_sync(self, self.store, "تم حذف البصمة بنجاح.")
+                self.set_member(self.member)
                 return
-            self.member["fingerprint_id"] = ""
-            self.member["updated_at"] = now_str()
-            self.store.save_members(push_to_esp=False)
-            start_members_sync(self, self.store, "تم حذف البصمة بنجاح.")
-            self.set_member(self.member)
+            fp_to_delete = pending_fps.pop(0)
+            thread = ESPOperationThread("delete", self.store.settings, fingerprint_id=fp_to_delete)
+            self._delete_fingerprint_thread = thread
 
-        thread.done.connect(finished)
-        thread.start()
+            def finished(result: Dict[str, Any], deleted_id: int = fp_to_delete) -> None:
+                if not result.get("success"):
+                    self.delete_fingerprint_btn.setEnabled(True)
+                    error = result.get("error", result.get("error_detail", "delete_failed"))
+                    QMessageBox.warning(self, "فشل حذف البصمة", f"DELETE FAILED ({deleted_id}): {error}")
+                    self.set_member(self.member)
+                    return
+                remove_member_fingerprint_id(self.member, deleted_id)
+                delete_next()
+
+            thread.done.connect(finished)
+            thread.start()
+
+        delete_next()
 
     def edit_member(self) -> None:
         if not self.member:
@@ -4600,6 +4962,7 @@ class AddSubscriptionPage(BasePage):
         self.back_callback = back_callback
         self.save_callback = save_callback
         self.pay_remaining_callback = pay_remaining_callback
+        self._selected_member_id: str = ""
 
         self.scroll = QScrollArea()
         self.scroll.setObjectName("pageScroll")
@@ -4821,7 +5184,12 @@ class AddSubscriptionPage(BasePage):
         return next((m for m in self.store.members if m.get("member_id") == member_id), None)
 
     def select_member(self, member_id: str) -> None:
+        self._selected_member_id = str(member_id or "").strip()
         if self.member_picker is None:
+            member = self.store.find_member_by_id(self._selected_member_id)
+            if member is not None:
+                self.fill_member_from_existing(member)
+                self.mobile.setText(str(member.get("mobile", "")))
             return
         for idx in range(self.member_picker.count()):
             if self.member_picker.itemData(idx) == member_id:
@@ -4833,10 +5201,28 @@ class AddSubscriptionPage(BasePage):
         if self.is_renewal:
             return self.selected_member()
         if self.is_smart or self.mode == "new_subscription":
+            name_val = normalize_name(self.name.text())
             mobile = normalize_mobile(self.mobile.text().strip())
+            if self._selected_member_id:
+                selected = self.store.find_member_by_id(self._selected_member_id)
+                if selected is not None:
+                    sel_name = normalize_name(str(selected.get("name", "")))
+                    sel_mobile = normalize_mobile(str(selected.get("mobile", "")))
+                    if (not name_val or sel_name == name_val) and (not mobile or sel_mobile == mobile):
+                        return selected
+            if name_val and mobile:
+                exact = self.store.find_member_by_name_and_mobile(self.name.text().strip(), mobile)
+                if exact is not None:
+                    return exact
             if not mobile:
                 return None
-            return self.store.find_member_by_mobile(mobile)
+            matches = self.store.find_members_by_mobile(mobile)
+            if len(matches) == 1:
+                candidate = matches[0]
+                cand_name = normalize_name(str(candidate.get("name", "")))
+                if not name_val or cand_name == name_val:
+                    return candidate
+            return None
         return None
 
     def on_mobile_changed(self, text: str) -> None:
@@ -4851,10 +5237,12 @@ class AddSubscriptionPage(BasePage):
         member = self.store.find_member_by_name(text)
         if not member:
             return
+        self._selected_member_id = str(member.get("member_id", "")).strip()
         self.mobile.setText(str(member.get("mobile", "")))
         self.fill_member_from_existing(member)
 
     def fill_member_from_existing(self, member: Dict[str, Any]) -> None:
+        self._selected_member_id = str(member.get("member_id", "")).strip()
         self.name.setText(str(member.get("name", "")))
         gender = str(member.get("gender", "male"))
         self.gender.setCurrentIndex(1 if gender == "female" else 0)
@@ -4869,6 +5257,7 @@ class AddSubscriptionPage(BasePage):
         self.update_calc()
 
     def clear_form(self) -> None:
+        self._selected_member_id = ""
         self.name.clear()
         self.mobile.clear()
         if self.member_picker is not None:
@@ -4895,10 +5284,12 @@ class AddSubscriptionPage(BasePage):
         if not member:
             # Keep any pre-filled name/mobile values intact when the picker is
             # briefly in a no-selection state during refreshes or mode switches.
+            self._selected_member_id = ""
             self.start_programmatic_change = True
             self.start.setDate(QDate.currentDate())
             self.update_calc()
             return
+        self._selected_member_id = str(member.get("member_id", "")).strip()
         self.name.setText(str(member.get("name", "")))
         self.mobile.setText(str(member.get("mobile", "")))
         self.gender.setCurrentIndex(1 if str(member.get("gender", "male")) == "female" else 0)
@@ -4977,16 +5368,25 @@ class AddSubscriptionPage(BasePage):
                 self.pay_remaining_callback(str(member.get("member_id", "")))
             return
         normalized_mobile = normalize_mobile(mobile)
-        existing = member or self.store.find_member_by_name_and_mobile(name, normalized_mobile) or self.store.find_member_by_mobile(normalized_mobile)
+        same_phone_all = self.store.find_members_by_mobile(normalized_mobile)
+        single_phone_same_name = (
+            same_phone_all[0]
+            if len(same_phone_all) == 1 and normalize_name(str(same_phone_all[0].get("name", ""))) == normalize_name(name)
+            else None
+        )
+        existing = (
+            member
+            or self.store.find_member_by_name_and_mobile(name, normalized_mobile)
+            or (same_phone_all[0] if self.is_renewal and len(same_phone_all) == 1 else single_phone_same_name)
+        )
         is_new_sub = not self.is_renewal and not (self.is_smart and existing)
         if is_new_sub:
             dup_exact = self.store.find_member_by_name_and_mobile(name, normalized_mobile)
             if dup_exact is not None:
                 QMessageBox.warning(self, "تنبيه تكرار المشترك", f"لا يمكن تسجيل المشترك: الاسم '{name}' ورقم الهاتف مسجلان بالفعل لعضو موجود.")
                 return
-            same_phone_members = self.store.find_members_by_mobile(normalized_mobile)
-            if same_phone_members:
-                other_names = "، ".join(str(m.get("name", "")) for m in same_phone_members if str(m.get("name", "")).strip())
+            if same_phone_all:
+                other_names = "، ".join(str(m.get("name", "")) for m in same_phone_all if str(m.get("name", "")).strip())
                 ans = QMessageBox.question(
                     self,
                     "تنبيه اشتراك رقم الهاتف",
@@ -5018,9 +5418,7 @@ class AddSubscriptionPage(BasePage):
             debug_log(f"AddSubscriptionPage.save:value-error {exc}")
             QMessageBox.warning(self, "تنبيه", str(exc))
             return
-        saved_member = self.store.find_member_by_mobile(normalize_mobile(mobile))
-        if saved_member and not str(saved_member.get("fingerprint_id", "")).strip():
-            QTimer.singleShot(0, lambda m=saved_member: start_fingerprint_enrollment(self, self.store, m))
+        saved_member = self.store.find_member_by_id(str(payment.get("member_id", ""))) or self.store.find_member_by_name_and_mobile(name, normalized_mobile)
         if name and mobile:
             try:
                 debug_log("AddSubscriptionPage.save:queue-google-contact")
@@ -5047,6 +5445,9 @@ class AddSubscriptionPage(BasePage):
         except Exception as exc:
             debug_log(f"AddSubscriptionPage.save:back-callback-error {exc}")
             QMessageBox.warning(self, "تنبيه", f"تم الحفظ لكن تعذر الرجوع للصفحة الرئيسية: {exc}")
+        if saved_member and not member_has_fingerprint(saved_member) and esp_client.is_enabled(self.store.settings):
+            host_win = self.window() or self
+            QTimer.singleShot(150, lambda m=saved_member, w=host_win: start_fingerprint_enrollment(w, self.store, m, allow_additional=False))
 
 
 class RemainingPaymentPage(BasePage):
@@ -5286,12 +5687,7 @@ class RemainingPaymentPage(BasePage):
         except ValueError as exc:
             QMessageBox.warning(self, "تنبيه", str(exc))
             return
-        saved_member = next(
-            (m for m in self.store.members if str(m.get("member_id", "")) == str(member.get("member_id", ""))),
-            member,
-        )
-        if not str(saved_member.get("fingerprint_id", "")).strip():
-            QTimer.singleShot(0, lambda m=saved_member: start_fingerprint_enrollment(self, self.store, m))
+        saved_member = self.store.find_member_by_id(str(member.get("member_id", ""))) or member
         if member is not None and member.get("mobile"):
             try:
                 self.store.queue_google_contact(member)
@@ -5304,6 +5700,9 @@ class RemainingPaymentPage(BasePage):
         self.clear_form()
         self.save_callback()
         self.back_callback()
+        if saved_member and not member_has_fingerprint(saved_member) and esp_client.is_enabled(self.store.settings):
+            host_win = self.window() or self
+            QTimer.singleShot(150, lambda m=saved_member, w=host_win: start_fingerprint_enrollment(w, self.store, m, allow_additional=False))
 
     def refresh(self) -> None:
         self.member_picker.blockSignals(True)
@@ -6152,6 +6551,9 @@ class SettingsPage(BasePage):
         self.add_plan_btn = QPushButton("+ إضافة خطة")
         self.add_plan_btn.setObjectName("secondaryButton")
         self.add_plan_btn.clicked.connect(self.add_plan_row)
+        self.manage_duplicates_btn = QPushButton("فحص وحذف الأعضاء المكررين")
+        self.manage_duplicates_btn.setObjectName("secondaryButton")
+        self.manage_duplicates_btn.clicked.connect(self.open_duplicate_members_dialog)
         self.delete_selected_btn = QPushButton("حذف الخطة المحددة")
         self.delete_selected_btn.setObjectName("dangerButton")
         self.delete_selected_btn.clicked.connect(self.delete_selected_plan)
@@ -6159,6 +6561,7 @@ class SettingsPage(BasePage):
         actions.addWidget(self.sync_contacts_btn)
         actions.addWidget(self.force_sync_contacts_btn)
         actions.addWidget(self.add_plan_btn)
+        actions.addWidget(self.manage_duplicates_btn)
         actions.addWidget(self.delete_selected_btn)
         actions.addStretch(1)
         self.scroll_layout.addLayout(actions)
@@ -6186,7 +6589,7 @@ class SettingsPage(BasePage):
             self.confirm_password.clear()
 
     def set_settings_controls_enabled(self, enabled: bool) -> None:
-        for attr in ("manager_mobile", "daily_report_time", "whatsapp_enabled_toggle", "whatsapp_send_mode", "whatsapp_letter_delay", "whatsapp_hourly_order", "message_bank_tabs", "update_message_bank_btn", "plans_table", "methods", "expense_categories", "save_settings_btn", "sync_contacts_btn", "force_sync_contacts_btn", "add_plan_btn", "delete_selected_btn", "search_bar_x", "search_bar_y", "test_calibration_btn", "chat_input_x", "chat_input_y", "test_chat_calibration_btn", "esp_ip", "esp_port", "esp_enabled_toggle"):
+        for attr in ("manager_mobile", "daily_report_time", "whatsapp_enabled_toggle", "whatsapp_send_mode", "whatsapp_letter_delay", "whatsapp_hourly_order", "message_bank_tabs", "update_message_bank_btn", "plans_table", "methods", "expense_categories", "save_settings_btn", "sync_contacts_btn", "force_sync_contacts_btn", "add_plan_btn", "manage_duplicates_btn", "delete_selected_btn", "search_bar_x", "search_bar_y", "test_calibration_btn", "chat_input_x", "chat_input_y", "test_chat_calibration_btn", "esp_ip", "esp_port", "esp_enabled_toggle"):
             widget = getattr(self, attr, None)
             if widget is not None:
                 widget.setEnabled(enabled)
@@ -6475,6 +6878,16 @@ class SettingsPage(BasePage):
         QMessageBox.information(self, "تم", "تم حفظ الإعدادات بنجاح.")
         self.refresh()
 
+    def open_duplicate_members_dialog(self) -> None:
+        if not self.password_unlocked:
+            QMessageBox.warning(self, "تنبيه", "افتح الإعدادات أولًا قبل فحص وحذف الأعضاء المكررين.")
+            return
+        dlg = DuplicateMembersDialog(self.store, self)
+        if dlg.exec() == QDialog.Accepted:
+            win = self.window()
+            if win is not None and hasattr(win, "refresh_background_views"):
+                win.refresh_background_views()
+
     def update_message_bank(self) -> None:
         """Save the updated message bank from the tabs to JSON file."""
         if not self.password_unlocked:
@@ -6610,8 +7023,8 @@ class SettingsPage(BasePage):
                 if reset_members == QMessageBox.Yes:
                     cleared_count = 0
                     for m in self.store.members:
-                        if m.get("fingerprint_id"):
-                            m["fingerprint_id"] = ""
+                        if member_has_fingerprint(m) or m.get("fingerprint_id") or m.get("fingerprint_ids"):
+                            set_member_fingerprint_ids(m, [])
                             cleared_count += 1
                     self.store.save_members(push_to_esp=False)
                     self.store.member_permissions = {}
@@ -7019,10 +7432,198 @@ class AddSubscriptionDialog(QDialog):
         except ValueError as exc:
             QMessageBox.warning(self, "تنبيه", str(exc))
             return
-        saved_member = self.store.find_member_by_mobile(normalize_mobile(mobile))
-        if saved_member and not str(saved_member.get("fingerprint_id", "")).strip():
-            QTimer.singleShot(0, lambda m=saved_member: start_fingerprint_enrollment(self, self.store, m))
+        saved_member = self.store.find_member_by_id(str(payment.get("member_id", ""))) or self.store.find_member_by_name_and_mobile(name, normalized_mobile)
         QMessageBox.information(self, "تم", f"تم الحفظ بنجاح رقم {payment['invoice_no']}")
+        host_parent = self.parent() if isinstance(self.parent(), QWidget) else self.window()
+        self.accept()
+        if saved_member and not member_has_fingerprint(saved_member) and esp_client.is_enabled(self.store.settings) and host_parent is not None:
+            QTimer.singleShot(150, lambda m=saved_member, p=host_parent: start_fingerprint_enrollment(p, self.store, m, allow_additional=False))
+
+
+class DuplicateMembersDialog(QDialog):
+    """Find and selectively remove duplicate or similar member profiles with confirmation."""
+
+    def __init__(self, store: Store, parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self.store = store
+        self.groups: List[Dict[str, Any]] = []
+        self.row_entries: List[Tuple[int, Dict[str, Any]]] = []
+        self.setWindowTitle("فحص وحذف الأعضاء المكررين أو المتشابهين")
+        self.setMinimumSize(1020, 620)
+        fit_dialog_to_screen(self, 1140, 680)
+        self.setLayoutDirection(Qt.RightToLeft)
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(16, 16, 16, 16)
+        layout.setSpacing(10)
+        layout.addWidget(make_label("فحص الأعضاء المكررين (نفس الرقم / نفس الاسم / أسماء أو أرقام متشابهة)", "dialogTitle"))
+        self.summary_label = make_label("", "smallMuted")
+        layout.addWidget(self.summary_label)
+
+        top_bar = QHBoxLayout()
+        top_bar.setDirection(QBoxLayout.Direction.RightToLeft)
+        self.auto_select_btn = QPushButton("تحديد المكررين تلقائياً (الاحتفاظ بالأحدث)")
+        self.auto_select_btn.setObjectName("secondaryButton")
+        self.auto_select_btn.clicked.connect(self.auto_select_duplicates)
+        self.clear_select_btn = QPushButton("إلغاء تحديد الكل")
+        self.clear_select_btn.setObjectName("secondaryButton")
+        self.clear_select_btn.clicked.connect(self.clear_all_selections)
+        self.merge_checkbox = QCheckBox("دمج فواتير وبصمات المحذوف مع العضو المتبقي في المجموعة")
+        self.merge_checkbox.setChecked(True)
+        top_bar.addWidget(self.auto_select_btn)
+        top_bar.addWidget(self.clear_select_btn)
+        top_bar.addWidget(self.merge_checkbox, 1)
+        layout.addLayout(top_bar)
+
+        self.table = QTableWidget()
+        configure_table(self.table)
+        headers = ["حذف؟", "المجموعة / السبب", "الكود", "الاسم", "الموبايل", "الحالة", "نهاية الاشتراك", "البصمات", "عدد الفواتير"]
+        self.table.setColumnCount(len(headers))
+        self.table.setHorizontalHeaderLabels(headers)
+        self.table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeToContents)
+        self.table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeToContents)
+        self.table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeToContents)
+        self.table.horizontalHeader().setSectionResizeMode(3, QHeaderView.Stretch)
+        self.table.horizontalHeader().setSectionResizeMode(4, QHeaderView.ResizeToContents)
+        self.table.horizontalHeader().setSectionResizeMode(5, QHeaderView.ResizeToContents)
+        self.table.horizontalHeader().setSectionResizeMode(6, QHeaderView.ResizeToContents)
+        self.table.horizontalHeader().setSectionResizeMode(7, QHeaderView.ResizeToContents)
+        self.table.horizontalHeader().setSectionResizeMode(8, QHeaderView.ResizeToContents)
+        layout.addWidget(self.table, 1)
+
+        bottom_bar = QHBoxLayout()
+        bottom_bar.setDirection(QBoxLayout.Direction.RightToLeft)
+        self.remove_btn = QPushButton("حذف المحددين")
+        self.remove_btn.setObjectName("dangerButton")
+        self.remove_btn.clicked.connect(self.confirm_and_remove)
+        close_btn = QPushButton("إغلاق")
+        close_btn.setObjectName("secondaryButton")
+        close_btn.clicked.connect(self.reject)
+        bottom_bar.addWidget(self.remove_btn)
+        bottom_bar.addWidget(close_btn)
+        bottom_bar.addStretch(1)
+        layout.addLayout(bottom_bar)
+
+        self.populate()
+
+    def populate(self) -> None:
+        self.groups = self.store.find_duplicate_member_groups()
+        self.row_entries = []
+        for g_idx, g in enumerate(self.groups):
+            for m in g["members"]:
+                self.row_entries.append((g_idx, m))
+
+        if not self.groups:
+            self.summary_label.setText("لا توجد أي عضويات مكررة أو متشابهة حالياً.")
+        else:
+            self.summary_label.setText(f"تم العثور على {len(self.groups)} مجموعة تشابه/تكرار (بإجمالي {len(self.row_entries)} سجل).")
+        self.remove_btn.setEnabled(bool(self.groups))
+        self.auto_select_btn.setEnabled(bool(self.groups))
+
+        self.table.setRowCount(len(self.row_entries))
+        for r, (g_idx, m) in enumerate(self.row_entries):
+            reasons_txt = "، ".join(self.groups[g_idx]["reasons"])
+            cb_item = QTableWidgetItem()
+            cb_item.setFlags(Qt.ItemIsUserCheckable | Qt.ItemIsEnabled | Qt.ItemIsSelectable)
+            cb_item.setCheckState(Qt.Unchecked)
+            cb_item.setData(Qt.UserRole, str(m.get("member_id", "")))
+            self.table.setItem(r, 0, cb_item)
+
+            vals = [
+                f"#{g_idx + 1}: {reasons_txt}",
+                str(m.get("member_id", "")),
+                str(m.get("name", "")),
+                str(m.get("mobile", "")),
+                status_ar(str(m.get("current_status", "expired"))),
+                display_date(m.get("last_subscription_end", "")),
+                format_member_fingerprints(m),
+                str(len(m.get("subscriptions_history", []))),
+            ]
+            for c_idx, val in enumerate(vals, start=1):
+                cell = item(val)
+                self.table.setItem(r, c_idx, cell)
+            self.table.setRowHeight(r, 42)
+
+    def _keep_priority_key(self, m: Dict[str, Any]) -> Tuple[int, int, str, int, str]:
+        is_active = 1 if str(m.get("current_status", "")) == "active" else 0
+        has_fp = 1 if member_has_fingerprint(m) else 0
+        end_str = str(m.get("last_subscription_end", "") or "")
+        hist_len = len(m.get("subscriptions_history", []))
+        updated = norm_dt(m.get("updated_at") or m.get("last_payment_date"))
+        return (is_active, has_fp, end_str, hist_len, updated)
+
+    def auto_select_duplicates(self) -> None:
+        if not self.groups:
+            return
+        keep_ids = set()
+        for g in self.groups:
+            best = max(g["members"], key=self._keep_priority_key)
+            keep_ids.add(str(best.get("member_id", "")).strip())
+        for r, (_g_idx, m) in enumerate(self.row_entries):
+            mid = str(m.get("member_id", "")).strip()
+            cb = self.table.item(r, 0)
+            if cb is not None:
+                cb.setCheckState(Qt.Unchecked if mid in keep_ids else Qt.Checked)
+
+    def clear_all_selections(self) -> None:
+        for r in range(self.table.rowCount()):
+            cb = self.table.item(r, 0)
+            if cb is not None:
+                cb.setCheckState(Qt.Unchecked)
+
+    def confirm_and_remove(self) -> None:
+        selected_ids: List[str] = []
+        selected_names: List[str] = []
+        for r, (_g_idx, m) in enumerate(self.row_entries):
+            cb = self.table.item(r, 0)
+            if cb is not None and cb.checkState() == Qt.Checked:
+                selected_ids.append(str(m.get("member_id", "")).strip())
+                selected_names.append(f"{m.get('name', '')} ({m.get('member_id', '')})")
+
+        if not selected_ids:
+            QMessageBox.warning(self, "تنبيه", "حدد عضواً واحداً على الأقل للحذف.")
+            return
+
+        selected_set = set(selected_ids)
+        merge_map: Dict[str, str] = {}
+        full_group_deletions = 0
+        if self.merge_checkbox.isChecked():
+            for g in self.groups:
+                remaining = [m for m in g["members"] if str(m.get("member_id", "")).strip() not in selected_set]
+                if not remaining:
+                    full_group_deletions += 1
+                    continue
+                keep_target = max(remaining, key=self._keep_priority_key)
+                keep_id = str(keep_target.get("member_id", "")).strip()
+                for m in g["members"]:
+                    mid = str(m.get("member_id", "")).strip()
+                    if mid in selected_set:
+                        merge_map[mid] = keep_id
+
+        extra_warn = (
+            f"\n⚠️ تنبيه: هناك {full_group_deletions} مجموعة سيتم حذف جميع أعضائها بالكامل دون الإبقاء على عضو للدمج!"
+            if full_group_deletions
+            else ""
+        )
+        preview = "\n• ".join(selected_names[:10])
+        if len(selected_names) > 10:
+            preview += f"\n... و {len(selected_names) - 10} آخرين"
+        ans = QMessageBox.question(
+            self,
+            "تأكيد حذف المكررين",
+            f"سيتم حذف {len(selected_ids)} عضو مكرر:\n• {preview}{extra_warn}\n\nهل أنت متأكد من المتابعة؟",
+            QMessageBox.Yes | QMessageBox.No,
+            QMessageBox.No,
+        )
+        if ans != QMessageBox.Yes:
+            return
+
+        res = self.store.remove_duplicate_members(selected_ids, merge_map=merge_map if self.merge_checkbox.isChecked() else None)
+        QMessageBox.information(
+            self,
+            "تم الحذف",
+            f"تم حذف {res.get('removed', 0)} عضو مكرر بنجاح (تم دمج بيانات {res.get('merged', 0)} منهم).",
+        )
         self.accept()
 
 
@@ -8042,7 +8643,7 @@ class MemberDetailsDialog(QDialog):
         follow_text = ""
         if member.get("member_type") == "lead" or member.get("follow_up_date") or member.get("notes"):
             follow_text = f"  |  متابعة: {display_date(member.get('follow_up_date', ''))}  |  ملاحظات: {member.get('notes', '-')}"
-        fingerprint_text = str(member.get("fingerprint_id", "")).strip() or "غير مسجلة"
+        fingerprint_text = format_member_fingerprints(member)
         layout.addWidget(
             make_label(
                 f"النوع: {gender_ar(str(member.get('gender')))}  |  الحالة: {status_ar(str(member.get('current_status')))}  |  آخر اشتراك: {member.get('last_subscription_type', '-')}  |  رقم البصمة: {fingerprint_text}{follow_text}",
@@ -8209,17 +8810,29 @@ class ESPOperationThread(QThread):
         self.done.emit(result)
 
 
-def start_fingerprint_enrollment(parent: QWidget, store: Store, member: Dict[str, Any]) -> None:
-    if not store.esp_command_allowed() or str(member.get("fingerprint_id", "")).strip():
+def start_fingerprint_enrollment(
+    parent: QWidget,
+    store: Store,
+    member: Dict[str, Any],
+    allow_additional: bool = False,
+) -> None:
+    if not allow_additional and member_has_fingerprint(member):
+        return
+    if not store.esp_command_allowed():
+        if esp_client.is_enabled(store.settings):
+            try:
+                status = esp_client.get_esp_status(store.settings, timeout=2.5)
+                if status.get("success") is True:
+                    store.esp_connected = True
+                    store.esp_status_checked_at = time.monotonic()
+            except Exception:
+                pass
         if not store.esp_command_allowed():
             QMessageBox.warning(parent, "جهاز ESP غير متصل", "لا يمكن بدء تسجيل البصمة قبل تحديث حالة ESP والتأكد من اتصاله.")
-        return
+            return
 
-    # Proactive eviction if capacity is reached (>= 1000 enrolled members with fingerprints)
-    enrolled_count = len([
-        m for m in store.members
-        if str(m.get("fingerprint_id", "")).strip() and str(m.get("fingerprint_id", "")).strip() not in ("0", "None", "-1")
-    ])
+    # Proactive eviction if capacity is reached (>= 1000 enrolled fingerprint templates)
+    enrolled_count = sum(len(get_member_fingerprint_ids(m)) for m in store.members)
     if enrolled_count >= 1000:
         evicted = store.evict_oldest_expired_fingerprint()
         if evicted:
@@ -8307,10 +8920,21 @@ def start_fingerprint_enrollment(parent: QWidget, store: Store, member: Dict[str
         if result.get("success") is True and valid_fingerprint_id:
             store.esp_connected = True
             store.esp_status_checked_at = time.monotonic()
-            member["fingerprint_id"] = fingerprint_id
+            updated_ids = add_member_fingerprint_id(member, fingerprint_id)
             member["updated_at"] = now_str()
             store.save_members(push_to_esp=False)
-            start_members_sync(parent, store, f"تم تسجيل البصمة بنجاح. الرقم: {member['fingerprint_id']}")
+            try:
+                if hasattr(parent, "set_member"):
+                    parent.set_member(member)
+                elif hasattr(parent, "refresh"):
+                    parent.refresh()
+                win = parent.window() if hasattr(parent, "window") else None
+                if win is not None and hasattr(win, "refresh_background_views"):
+                    win.refresh_background_views()
+            except Exception:
+                pass
+            ids_text = ", ".join(str(x) for x in updated_ids)
+            start_members_sync(parent, store, f"تم تسجيل البصمة بنجاح. الرقم الجديد: {fingerprint_id}\nبصمات العضو: {ids_text}")
             return
         error = result.get("error", result.get("error_detail", "enrollment_failed"))
         if error == "fingerprint_storage_full":
@@ -8323,7 +8947,7 @@ def start_fingerprint_enrollment(parent: QWidget, store: Store, member: Dict[str
                     "إخلاء مساحة وإعادة المحاولة",
                     f"ذاكرة حساس البصمة كانت ممتلئة.\nتم حذف بصمة أقدم عضو منتهي اشتراكه ({evicted_name}).\nاضغط موافق لبدء التسجيل في المكان المتاح.",
                 )
-                start_fingerprint_enrollment(parent, store, member)
+                start_fingerprint_enrollment(parent, store, member, allow_additional=allow_additional)
                 return
             else:
                 QMessageBox.warning(
@@ -8350,7 +8974,7 @@ def start_fingerprint_enrollment(parent: QWidget, store: Store, member: Dict[str
             QMessageBox.Retry,
         )
         if reply == QMessageBox.Retry:
-            start_fingerprint_enrollment(parent, store, member)
+            start_fingerprint_enrollment(parent, store, member, allow_additional=allow_additional)
 
     def cancel_requested() -> None:
         if cancelled["finished"] or cancelled["value"]:
@@ -9901,7 +10525,7 @@ class FingerprintDevicePage(BasePage):
         self._push_test_payload(self._test_members_payload(allowed))
 
     def refresh(self) -> None:
-        enrolled = sum(1 for member in self.store.members if str(member.get("fingerprint_id", "")).strip())
+        enrolled = sum(1 for member in self.store.members if member_has_fingerprint(member))
         without_fingerprint = len(self.store.members) - enrolled
         self.member_counts_label.setText(
             f"إجمالي الأعضاء: {len(self.store.members)}\n"
@@ -10074,10 +10698,15 @@ class MainWindow(QMainWindow):
         thread.start()
 
     def handle_esp_scan(self, scan: Dict[str, Any]) -> None:
-        member_id = str(scan.get("member_id", "")).strip()
-        member = next((m for m in self.store.members if str(m.get("member_id", "")) == member_id), None)
+        raw_member_id = str(scan.get("member_id", "")).strip()
+        base_member_id = raw_member_id.split("#", 1)[0].strip()
+        scan_fp_id = _parse_valid_fp_id(scan.get("fingerprint_id"))
+        member = next((m for m in self.store.members if str(m.get("member_id", "")).strip() == base_member_id), None)
+        if member is None and scan_fp_id is not None:
+            member = next((m for m in self.store.members if scan_fp_id in get_member_fingerprint_ids(m)), None)
         if member is None:
             return
+        member_id = str(member.get("member_id", "")).strip()
 
         name = str(member.get("name", ""))
         days_left = calculate_days_left(member.get("last_subscription_end", ""))

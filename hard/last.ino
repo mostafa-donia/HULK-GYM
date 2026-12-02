@@ -336,6 +336,7 @@ AsyncEnrollState asyncEnrollState = ENROLL_IDLE;
 int asyncEnrollFingerprintID = -1;
 uint8_t asyncEnrollSecondAttempts = 0;
 uint8_t asyncEnrollMismatchRetries = 0;
+uint8_t asyncEnrollCycleRetries = 0;
 unsigned long asyncEnrollStateStarted = 0;
 String asyncEnrollError = "";
 
@@ -2791,6 +2792,7 @@ void startAsyncEnrollment(int id, const String &memberID)
   asyncEnrollFingerprintID = id;
   asyncEnrollSecondAttempts = 0;
   asyncEnrollMismatchRetries = 0;
+  asyncEnrollCycleRetries = 0;
   asyncEnrollError = "";
   asyncEnrollState = ENROLL_WAIT_FIRST;
   asyncEnrollStateStarted = millis();
@@ -2856,6 +2858,13 @@ void processAsyncEnrollment()
       p = finger.getImage();
       if (p == FINGERPRINT_OK)
       {
+        // Let fingertip settle flat before converting to avoid partial edge templates
+        delay(150);
+        p = finger.getImage();
+        if (p != FINGERPRINT_OK)
+        {
+          break;
+        }
         p = finger.image2Tz(1);
         if (p == FINGERPRINT_OK)
         {
@@ -2887,6 +2896,12 @@ void processAsyncEnrollment()
       p = finger.getImage();
       if (p == FINGERPRINT_NOFINGER)
       {
+        // Debounce removal so sample 2 never captures the lifting edge
+        delay(250);
+        if (finger.getImage() != FINGERPRINT_NOFINGER)
+        {
+          break;
+        }
         Serial.println("[ENROLL] FINGER REMOVED: Ready for sample 2");
         setStatus("ENROLL [2/2]", TFT_CYAN);
         setMessage("Place Same Finger");
@@ -2904,10 +2919,43 @@ void processAsyncEnrollment()
       }
       break;
 
+    case ENROLL_RETRY_REMOVE:
+      p = finger.getImage();
+      if (p == FINGERPRINT_NOFINGER)
+      {
+        delay(250);
+        if (finger.getImage() != FINGERPRINT_NOFINGER)
+        {
+          break;
+        }
+        Serial.println("[ENROLL] FINGER REMOVED: Restarting cleanly from sample 1");
+        setStatus("ENROLL [1/2]", TFT_YELLOW);
+        setMessage("Retry From Step 1");
+        asyncEnrollState = ENROLL_WAIT_FIRST;
+        asyncEnrollStateStarted = millis();
+      }
+      else if (elapsed >= ASYNC_REMOVE_TIMEOUT)
+      {
+        Serial.println("[ENROLL] TIMEOUT: Finger not lifted on cycle retry");
+        setStatus("FAILED", TFT_RED);
+        setMessage("Enrollment Failed");
+        finishAsyncEnrollment(false, false, "remove_finger_timeout");
+        delay(1000);
+        showReady();
+      }
+      break;
+
     case ENROLL_WAIT_SECOND:
       p = finger.getImage();
       if (p == FINGERPRINT_OK)
       {
+        // Let fingertip settle flat before converting sample 2
+        delay(150);
+        p = finger.getImage();
+        if (p != FINGERPRINT_OK)
+        {
+          break;
+        }
         p = finger.image2Tz(2);
         if (p == FINGERPRINT_OK)
         {
@@ -2927,17 +2975,29 @@ void processAsyncEnrollment()
             asyncEnrollMismatchRetries++;
             Serial.print("[ENROLL] Mismatch attempt ");
             Serial.print(asyncEnrollMismatchRetries);
-            Serial.println("/8 - retrying sample 2");
-            if (asyncEnrollMismatchRetries < 8)
+            Serial.println("/3 (retrying)");
+            if (asyncEnrollMismatchRetries < 3)
             {
               setStatus("MISMATCH", TFT_YELLOW);
               setMessage("Lift Finger Then Place");
               asyncEnrollState = ENROLL_REMOVE_FIRST;
               asyncEnrollStateStarted = millis();
             }
+            else if (asyncEnrollCycleRetries < 2)
+            {
+              asyncEnrollCycleRetries++;
+              asyncEnrollMismatchRetries = 0;
+              Serial.print("[ENROLL] Restarting from sample 1 (cycle ");
+              Serial.print(asyncEnrollCycleRetries);
+              Serial.println("/2)");
+              setStatus("MISMATCH", TFT_YELLOW);
+              setMessage("Lift Finger - Retry Step 1");
+              asyncEnrollState = ENROLL_RETRY_REMOVE;
+              asyncEnrollStateStarted = millis();
+            }
             else
             {
-              Serial.println("[ENROLL] ERROR: Prints do not match after 8 attempts");
+              Serial.println("[ENROLL] ERROR: Prints do not match after full cycle retries");
               setStatus("FAILED", TFT_RED);
               setMessage("Enrollment Failed");
               finishAsyncEnrollment(false, false, "template_mismatch");
@@ -2948,13 +3008,22 @@ void processAsyncEnrollment()
         }
         else
         {
-          // Extraction on sample 2 failed, allow retry
+          // Extraction on sample 2 failed, allow retry or clean restart from sample 1
           asyncEnrollMismatchRetries++;
-          if (asyncEnrollMismatchRetries < 8)
+          if (asyncEnrollMismatchRetries < 3)
           {
             setStatus("MISMATCH", TFT_YELLOW);
             setMessage("Lift Finger Then Place");
             asyncEnrollState = ENROLL_REMOVE_FIRST;
+            asyncEnrollStateStarted = millis();
+          }
+          else if (asyncEnrollCycleRetries < 2)
+          {
+            asyncEnrollCycleRetries++;
+            asyncEnrollMismatchRetries = 0;
+            setStatus("MISMATCH", TFT_YELLOW);
+            setMessage("Lift Finger - Retry Step 1");
+            asyncEnrollState = ENROLL_RETRY_REMOVE;
             asyncEnrollStateStarted = millis();
           }
           else
