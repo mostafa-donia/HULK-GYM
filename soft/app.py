@@ -4823,7 +4823,17 @@ class MemberDetailsPage(BasePage):
             QMessageBox.No,
         )
         if reply == QMessageBox.Yes:
-            start_fingerprint_enrollment(self, self.store, self.member, allow_additional=True)
+            host_win = self.window() or self
+            QTimer.singleShot(
+                50,
+                lambda m=self.member, w=host_win: start_fingerprint_enrollment(
+                    w,
+                    self.store,
+                    m,
+                    allow_additional=True,
+                    on_success=lambda updated: self.set_member(updated),
+                ),
+            )
 
     def sync_esp(self) -> None:
         start_members_sync(self, self.store)
@@ -8815,9 +8825,14 @@ def start_fingerprint_enrollment(
     store: Store,
     member: Dict[str, Any],
     allow_additional: bool = False,
+    on_success: Optional[Callable[[Dict[str, Any]], None]] = None,
 ) -> None:
+    if store.esp_enrollment_active:
+        debug_log("start_fingerprint_enrollment: already active, ignoring duplicate call")
+        return
     if not allow_additional and member_has_fingerprint(member):
         return
+    host_parent = parent.window() if hasattr(parent, "window") and parent.window() is not None else parent
     if not store.esp_command_allowed():
         if esp_client.is_enabled(store.settings):
             try:
@@ -8828,7 +8843,7 @@ def start_fingerprint_enrollment(
             except Exception:
                 pass
         if not store.esp_command_allowed():
-            QMessageBox.warning(parent, "جهاز ESP غير متصل", "لا يمكن بدء تسجيل البصمة قبل تحديث حالة ESP والتأكد من اتصاله.")
+            QMessageBox.warning(host_parent, "جهاز ESP غير متصل", "لا يمكن بدء تسجيل البصمة قبل تحديث حالة ESP والتأكد من اتصاله.")
             return
 
     # Proactive eviction if capacity is reached (>= 1000 enrolled fingerprint templates)
@@ -8839,26 +8854,31 @@ def start_fingerprint_enrollment(
             evicted_name = str(evicted.get("name", "عضو منتهي")).strip()
             debug_log(f"start_fingerprint_enrollment: reached capacity 1000. Evicted {evicted_name}")
             QMessageBox.information(
-                parent,
+                host_parent,
                 "إخلاء مكان للبصمة",
                 f"تم بلوغ الحد الأقصى لبصمات الحساس (1000 بصمة).\nتم تلقائياً حذف بصمة أقدم عضو منتهي اشتراكه ({evicted_name}) لإتاحة مكان للعضو الجديد.",
             )
         else:
             QMessageBox.warning(
-                parent,
+                host_parent,
                 "ذاكرة البصمة ممتلئة",
                 "ذاكرة جهاز البصمة ممتلئة بالكامل (1000 بصمة) وجميع الأعضاء مسجلون باشتراكات نشطة.\nلا يوجد أعضاء منتهية اشتراكاتهم لحذف بصمتهم تلقائياً.",
             )
             return
 
+    member_id = str(member.get("member_id", ""))
+    debug_log(f"start_fingerprint_enrollment: start member_id={member_id} allow_additional={allow_additional}")
     store.esp_enrollment_active = True
-    progress = QProgressDialog("تسجيل بصمة العضو:\nالخطوة [1/2]: ضع إصبعك بثبات على القارئ", "إلغاء", 0, 0, parent)
+    progress = QProgressDialog("تسجيل بصمة العضو:\nالخطوة [1/2]: ضع إصبعك بثبات على القارئ", "إلغاء", 0, 0, host_parent)
     progress.setWindowTitle("تسجيل بصمة عضو")
     progress.setMinimumWidth(420)
     progress.setWindowModality(Qt.WindowModal)
     progress.setMinimumDuration(0)
+    progress.setAutoClose(False)
+    progress.setAutoReset(False)
+    host_parent._active_enroll_progress = progress  # Keep strong reference until finished
     cancelled = {"value": False, "finished": False}
-    thread = ESPOperationThread("enroll", store.settings, member_id=str(member.get("member_id", "")))
+    thread = ESPOperationThread("enroll", store.settings, member_id=member_id)
     progress._esp_thread = thread
     status_thread_holder: Dict[str, Optional[ESPOperationThread]] = {"thread": None}
     status_timer = QTimer(progress)
@@ -8897,6 +8917,10 @@ def start_fingerprint_enrollment(
         "cancelled": "تم إلغاء التسجيل",
     }
 
+    def _clear_progress_ref() -> None:
+        if getattr(host_parent, "_active_enroll_progress", None) is progress:
+            host_parent._active_enroll_progress = None
+
     def finished(result: Dict[str, Any]) -> None:
         if result.get("started") is True:
             progress.setLabelText("تسجيل بصمة العضو:\nالخطوة [1/2]: ضع إصبعك بثبات على القارئ")
@@ -8909,6 +8933,7 @@ def start_fingerprint_enrollment(
         status_timer_active["value"] = False
         store.esp_enrollment_active = False
         progress.close()
+        _clear_progress_ref()
         if cancelled["value"]:
             return
         fingerprint_id = result.get("fingerprint_id")
@@ -8918,47 +8943,53 @@ def start_fingerprint_enrollment(
             and 1 <= fingerprint_id <= 1000
         )
         if result.get("success") is True and valid_fingerprint_id:
+            debug_log(f"start_fingerprint_enrollment: success member_id={member_id} fingerprint_id={fingerprint_id}")
             store.esp_connected = True
             store.esp_status_checked_at = time.monotonic()
             updated_ids = add_member_fingerprint_id(member, fingerprint_id)
             member["updated_at"] = now_str()
             store.save_members(push_to_esp=False)
+            if on_success is not None:
+                try:
+                    on_success(member)
+                except Exception as exc:
+                    debug_log(f"start_fingerprint_enrollment: on_success error={exc}")
             try:
                 if hasattr(parent, "set_member"):
                     parent.set_member(member)
                 elif hasattr(parent, "refresh"):
                     parent.refresh()
-                win = parent.window() if hasattr(parent, "window") else None
-                if win is not None and hasattr(win, "refresh_background_views"):
-                    win.refresh_background_views()
+                if hasattr(host_parent, "refresh_background_views"):
+                    host_parent.refresh_background_views()
             except Exception:
                 pass
             ids_text = ", ".join(str(x) for x in updated_ids)
-            start_members_sync(parent, store, f"تم تسجيل البصمة بنجاح. الرقم الجديد: {fingerprint_id}\nبصمات العضو: {ids_text}")
+            start_members_sync(host_parent, store, f"تم تسجيل البصمة بنجاح. الرقم الجديد: {fingerprint_id}\nبصمات العضو: {ids_text}")
             return
         error = result.get("error", result.get("error_detail", "enrollment_failed"))
+        debug_log(f"start_fingerprint_enrollment: error member_id={member_id} error={error}")
         if error == "fingerprint_storage_full":
             evicted = store.evict_oldest_expired_fingerprint()
             if evicted:
                 evicted_name = str(evicted.get("name", "عضو منتهي")).strip()
                 debug_log(f"start_fingerprint_enrollment: ESP reported full. Evicted {evicted_name} and retrying.")
                 QMessageBox.information(
-                    parent,
+                    host_parent,
                     "إخلاء مساحة وإعادة المحاولة",
                     f"ذاكرة حساس البصمة كانت ممتلئة.\nتم حذف بصمة أقدم عضو منتهي اشتراكه ({evicted_name}).\nاضغط موافق لبدء التسجيل في المكان المتاح.",
                 )
-                start_fingerprint_enrollment(parent, store, member, allow_additional=allow_additional)
+                start_fingerprint_enrollment(host_parent, store, member, allow_additional=allow_additional, on_success=on_success)
                 return
             else:
                 QMessageBox.warning(
-                    parent,
+                    host_parent,
                     "ذاكرة البصمة ممتلئة",
                     "ذاكرة حساس البصمة ممتلئة (1000 بصمة) ولا توجد بصمات لأعضاء منتهية اشتراكاتهم لتفريغها.",
                 )
                 return
         if error == "enrollment_response_lost":
             QMessageBox.information(
-                parent,
+                host_parent,
                 "التسجيل ما زال غير مؤكد",
                 "ESP أغلق اتصال HTTP قبل إرسال النتيجة النهائية.\n"
                 "هذا لا يؤكد أن التسجيل توقف؛ قد يكون ESP ما زال ينتظر أو أنه سجل البصمة.\n"
@@ -8967,14 +8998,14 @@ def start_fingerprint_enrollment(
             return
         error_ar = ENROLL_ERRORS_AR.get(error, error)
         reply = QMessageBox.question(
-            parent,
+            host_parent,
             "فشل تسجيل البصمة",
             f"سبب الخطأ: {error_ar}\n\nهل تريد المحاولة مرة أخرى؟",
             QMessageBox.Retry | QMessageBox.Cancel,
             QMessageBox.Retry,
         )
         if reply == QMessageBox.Retry:
-            start_fingerprint_enrollment(parent, store, member, allow_additional=allow_additional)
+            start_fingerprint_enrollment(host_parent, store, member, allow_additional=allow_additional, on_success=on_success)
 
     def cancel_requested() -> None:
         if cancelled["finished"] or cancelled["value"]:
@@ -8985,19 +9016,19 @@ def start_fingerprint_enrollment(
         cancel_thread = ESPOperationThread(
             "cancel_enroll",
             store.settings,
-            member_id=str(member.get("member_id", "")),
+            member_id=member_id,
         )
         progress._cancel_thread = cancel_thread
 
         def cancel_finished(result: Dict[str, Any]) -> None:
+            progress.close()
+            _clear_progress_ref()
             if result.get("success") is True:
-                progress.close()
-                QMessageBox.information(parent, "تم", "تم إيقاف تسجيل البصمة من جهاز ESP.")
+                QMessageBox.information(host_parent, "تم", "تم إيقاف تسجيل البصمة من جهاز ESP.")
             else:
                 error = result.get("error", result.get("error_detail", "cancel_unsupported"))
-                progress.close()
                 QMessageBox.warning(
-                    parent,
+                    host_parent,
                     "لم يتم إيقاف جهاز ESP",
                     "تم إلغاء الانتظار في الكمبيوتر، لكن جهاز ESP ما زال قد يكون في وضع التسجيل.\n"
                     f"السبب: {error}\n"
@@ -9007,6 +9038,8 @@ def start_fingerprint_enrollment(
         cancel_thread.done.connect(cancel_finished)
         cancel_thread.finished.connect(cancel_thread.deleteLater)
         cancel_thread.start()
+
+    last_logged_step = {"step": ""}
 
     def poll_enrollment_status() -> None:
         if not status_timer_active["value"] or cancelled["value"]:
@@ -9029,7 +9062,10 @@ def start_fingerprint_enrollment(
             elif result.get("cancelled") is True or result.get("error"):
                 finished({"success": False, "error": result.get("error", "cancelled")})
             else:
-                step = result.get("step", "")
+                step = str(result.get("step", ""))
+                if step and step != last_logged_step["step"]:
+                    last_logged_step["step"] = step
+                    debug_log(f"start_fingerprint_enrollment: member_id={member_id} step={step}")
                 step_text = ENROLL_STEPS_AR.get(step, f"جاري التسجيل... ({step})")
                 progress.setLabelText(f"تسجيل بصمة العضو:\n{step_text}")
 
@@ -9042,11 +9078,11 @@ def start_fingerprint_enrollment(
         )
         status_thread.start()
 
+    status_timer.timeout.connect(poll_enrollment_status)
     progress.canceled.connect(cancel_requested)
     thread.done.connect(finished)
     thread.start()
     progress.show()
-    status_timer.timeout.connect(poll_enrollment_status)
 
 
 def start_members_sync(parent: QWidget, store: Store, success_prefix: str = "") -> None:
