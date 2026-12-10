@@ -118,6 +118,20 @@ void logDiag(const String &tag, const String &msg)
 #define RGB_GREEN_PIN  26
 #define RGB_BLUE_PIN   27
 
+#define GATE_RELAY_PIN                RGB_GREEN_PIN  // GPIO 26 (active HIGH)
+#define GATE_BUTTON_PIN               32             // Push button to GND (internal INPUT_PULLUP)
+#define GATE_BUTTON_DEBOUNCE_MS       50UL
+#define GATE_MANUAL_OPEN_DURATION_MS  3000UL
+
+bool manualGateOverrideActive = false;
+unsigned long manualGateOpenUntil = 0;
+bool gateBtnLastRawState = HIGH;
+bool gateBtnDebouncedState = HIGH;
+unsigned long gateBtnLastDebounceTime = 0;
+
+void showManualGateOpen();
+void updateManualGateButton();
+
 #define DFPLAYER_RX_PIN 16   // ESP32 RX <- DFPlayer TX
 #define DFPLAYER_TX_PIN 17   // ESP32 TX -> DFPlayer RX
 #define DFPLAYER_BAUD   9600
@@ -141,7 +155,7 @@ void updateBlueBlink()
 void setRGB(bool red, bool green, bool blue)
 {
   digitalWrite(RGB_RED_PIN, red ? HIGH : LOW);
-  digitalWrite(RGB_GREEN_PIN, green ? HIGH : LOW);
+  digitalWrite(RGB_GREEN_PIN, (green || manualGateOverrideActive) ? HIGH : LOW);
   digitalWrite(RGB_BLUE_PIN, blue ? HIGH : LOW);
 }
 
@@ -162,6 +176,9 @@ void initRgbAndDfPlayer()
   pinMode(RGB_RED_PIN, OUTPUT);
   pinMode(RGB_GREEN_PIN, OUTPUT);
   pinMode(RGB_BLUE_PIN, OUTPUT);
+  pinMode(GATE_BUTTON_PIN, INPUT_PULLUP);
+  gateBtnLastRawState = digitalRead(GATE_BUTTON_PIN);
+  gateBtnDebouncedState = gateBtnLastRawState;
   setRGB(false, false, false);
 
   DFSerial.begin(DFPLAYER_BAUD, SERIAL_8N1, DFPLAYER_RX_PIN, DFPLAYER_TX_PIN);
@@ -1559,7 +1576,7 @@ void showMemberInfo()
 
 void updateMemberDisplay()
 {
-  if (!memberDisplayActive)
+  if (!memberDisplayActive || manualGateOverrideActive)
     return;
 
   // IMPORTANT:
@@ -1812,6 +1829,7 @@ void loop()
   static unsigned long debugLoopCounter = 0;
   debugLoopCounter++;
 updateBlueBlink();
+  updateManualGateButton();
   server.handleClient();
   processAsyncEnrollment();
   updateWiFiState();
@@ -2267,6 +2285,78 @@ void showGranted()
 
   // Return to READY is handled by the non-blocking member display timer.
 
+}
+
+
+// =====================================================
+// MANUAL GATE OVERRIDE BUTTON (GPIO 32, INPUT_PULLUP)
+// =====================================================
+
+void showManualGateOpen()
+{
+  setRGB(false, true, false);
+  searchMode = false;
+  memberDisplayActive = false;
+
+  clearDynamicArea();
+  drawFingerprint(TFT_GREEN);
+  setStatus("GATE OPEN", TFT_GREEN);
+  setMessage("Manual Override");
+}
+
+void updateManualGateButton()
+{
+  bool rawState = digitalRead(GATE_BUTTON_PIN);
+  if (rawState != gateBtnLastRawState)
+  {
+    gateBtnLastDebounceTime = millis();
+    gateBtnLastRawState = rawState;
+  }
+
+  if ((millis() - gateBtnLastDebounceTime) >= GATE_BUTTON_DEBOUNCE_MS)
+  {
+    if (rawState != gateBtnDebouncedState)
+    {
+      gateBtnDebouncedState = rawState;
+      if (gateBtnDebouncedState == LOW)
+      {
+        bool wasActive = manualGateOverrideActive;
+        manualGateOverrideActive = true;
+        manualGateOpenUntil = millis() + GATE_MANUAL_OPEN_DURATION_MS;
+        digitalWrite(GATE_RELAY_PIN, HIGH);
+        if (!wasActive)
+        {
+          logDiag("[GATE]", "Manual button pressed -> Gate relay forced OPEN");
+          playAudio(2);
+          if (!enrollmentInProgress)
+          {
+            showManualGateOpen();
+          }
+        }
+      }
+    }
+  }
+
+  if (gateBtnDebouncedState == LOW && manualGateOverrideActive)
+  {
+    manualGateOpenUntil = millis() + GATE_MANUAL_OPEN_DURATION_MS;
+    digitalWrite(GATE_RELAY_PIN, HIGH);
+  }
+
+  if (
+    manualGateOverrideActive &&
+    gateBtnDebouncedState == HIGH &&
+    (long)(millis() - manualGateOpenUntil) >= 0
+  )
+  {
+    manualGateOverrideActive = false;
+    digitalWrite(GATE_RELAY_PIN, LOW);
+    logDiag("[GATE]", "Manual gate open finished -> Relay closed");
+    if (!enrollmentInProgress)
+    {
+      showReady();
+    }
+  }
 }
 
 
