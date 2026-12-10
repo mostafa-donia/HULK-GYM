@@ -22,7 +22,7 @@
 // Lower  = more forgiving
 // Higher = stricter
 #define R307_SECURITY_LEVEL FINGERPRINT_SECURITY_LEVEL_1
-#define DEFAULT_MIN_MATCH_SCORE 20
+#define DEFAULT_MIN_MATCH_SCORE 15
 uint16_t minMatchScore = DEFAULT_MIN_MATCH_SCORE;
 
 // Result display timeouts
@@ -206,6 +206,14 @@ Adafruit_Fingerprint finger(&FingerSerial);
 bool searchMode = true;
 bool fingerprintSensorReady = false;
 
+void flushFingerSerial()
+{
+  while (FingerSerial.available())
+  {
+    FingerSerial.read();
+  }
+}
+
 // =====================================================
 // TEMPORARY MEMBER DISPLAY / SCAN EVENT
 // Full member information is NEVER stored in LittleFS.
@@ -354,6 +362,8 @@ int asyncEnrollFingerprintID = -1;
 uint8_t asyncEnrollSecondAttempts = 0;
 uint8_t asyncEnrollMismatchRetries = 0;
 uint8_t asyncEnrollCycleRetries = 0;
+uint8_t asyncEnrollNoFingerCount = 0;
+unsigned long asyncEnrollLastLiftPoll = 0;
 unsigned long asyncEnrollStateStarted = 0;
 String asyncEnrollError = "";
 
@@ -523,8 +533,10 @@ void loadWiFiCredentials()
   savedPassword = prefs.getString("pass", "");
   savedStaticIP = prefs.getString("ip", "192.168.0.254");
   minMatchScore = prefs.getUInt("confid", DEFAULT_MIN_MATCH_SCORE);
-  if (minMatchScore > 25) {
-    minMatchScore = 20;
+  if (minMatchScore > 20 || minMatchScore < 10) {
+    minMatchScore = DEFAULT_MIN_MATCH_SCORE;
+    prefs.end();
+    prefs.begin("wifi", false);
     prefs.putUInt("confid", minMatchScore);
   }
 
@@ -1124,9 +1136,49 @@ void handleMembers()
 
 int findNextFingerprintID()
 {
+  bool dbUsed[1001] = {false};
+  File file = LittleFS.open("/members.json", "r");
+  if (file)
+  {
+    JsonDocument doc;
+    if (!deserializeJson(doc, file))
+    {
+      JsonObject members = doc["members"].as<JsonObject>();
+      if (!members.isNull())
+      {
+        for (JsonPair member : members)
+        {
+          int fpID = member.value()["fingerprint_id"] | 0;
+          if (fpID >= 1 && fpID <= 1000)
+          {
+            dbUsed[fpID] = true;
+          }
+        }
+      }
+    }
+    file.close();
+  }
+
+  flushFingerSerial();
   for (int id = 1; id <= 1000; id++)
   {
-    uint8_t p = finger.loadModel(id);
+    if (dbUsed[id])
+      continue;
+
+    uint8_t p = 0xFF;
+    for (uint8_t attempt = 0; attempt < 3; attempt++)
+    {
+      p = finger.loadModel(id);
+      if (p != 0x01 && p != 0xFF)
+        break;
+      flushFingerSerial();
+      delay(15);
+    }
+
+    // Never treat a persistent UART/communication error as an empty slot
+    if (p == 0x01 || p == 0xFF)
+      continue;
+
     if (p != FINGERPRINT_OK)
       return id;
     delay(2);
@@ -1744,6 +1796,7 @@ Serial.print("[MEMBERS] Loaded: ");
   // ESP32 GPIO 23 = TX
   // ===================================================
 
+  FingerSerial.setRxBufferSize(256);
   FingerSerial.begin(
     57600,
     SERIAL_8N1,
@@ -2446,77 +2499,93 @@ void showDenied(unsigned long duration)
 
 void searchFingerprint()
 {
-
-  uint8_t p =
-    finger.getImage();
-
-
-
-
-  if (
-    p == FINGERPRINT_NOFINGER
-  )
+  uint8_t p = finger.getImage();
+  if (p == FINGERPRINT_NOFINGER)
   {
     return;
   }
 
-
-  // Finger detected
-  playAudio(1);
+  // Show visual feedback immediately WITHOUT playing audio yet (prevents DFPlayer voltage dip during optical capture)
   logDiag("[SCAN]", "Finger detected on sensor");
-
   DBG("[SCAN] FINGER DETECTED -> showScanning()");
   showScanning();
-  DBG("[SCAN] showScanning() DONE");
 
+  // Wait briefly so fingertip flattens squarely on the prism instead of capturing the first partial graze
+  delay(180);
 
-  // ===================================================
-  // Convert image immediately from buffer to slot 1
-  // ===================================================
+  uint16_t bestID = 0;
+  uint16_t bestConfidence = 0;
+  bool sawCandidate = false;
+  bool matched = false;
+  uint8_t lastError = p;
 
-  DBG("[SCAN] Calling image2Tz()");
-  p = finger.image2Tz();
-  DBG_PRINT("[SCAN] image2Tz result = ");
-  DBG(p);
-
-  if (p != FINGERPRINT_OK)
+  for (uint8_t attempt = 0; attempt < 5; attempt++)
   {
-    logDiag("[SENSOR]", "Feature extraction failed - check finger placement (code " + String(p) + ")");
-    showDenied(FINGERPRINT_NOT_FOUND_DELAY);
-    return;
-  }
+    server.handleClient();
+    updateManualGateButton();
 
-  // ===================================================
-  // Search
-  // ===================================================
-
-  DBG("[SCAN] Calling fingerFastSearch()");
-  p = finger.fingerFastSearch();
-  DBG_PRINT("[SCAN] fingerFastSearch result = ");
-  DBG(p);
-
-  // Fallback: if fast heuristic search fails to match, do a full database search
-  if (p == FINGERPRINT_NOTFOUND)
-  {
-    if (finger.capacity < 100 || finger.capacity > 1000) {
-      finger.capacity = 1000;
+    flushFingerSerial();
+    p = finger.getImage();
+    if (p == FINGERPRINT_NOFINGER)
+    {
+      if (attempt == 0)
+      {
+        delay(100);
+        continue;
+      }
+      break;
     }
-    DBG("[SCAN] Fast search returned NOTFOUND, trying full fingerSearch()...");
-    p = finger.fingerSearch();
-    DBG_PRINT("[SCAN] fingerSearch fallback result = ");
-    DBG(p);
+
+    if (p == FINGERPRINT_OK)
+    {
+      p = finger.image2Tz(1);
+      if (p == FINGERPRINT_OK)
+      {
+        if (finger.capacity < 100 || finger.capacity > 1000)
+        {
+          finger.capacity = 1000;
+        }
+        p = finger.fingerSearch();
+        if (p == FINGERPRINT_OK)
+        {
+          sawCandidate = true;
+          if (finger.confidence >= bestConfidence)
+          {
+            bestID = finger.fingerID;
+            bestConfidence = finger.confidence;
+          }
+          if (finger.confidence >= minMatchScore)
+          {
+            matched = true;
+            break;
+          }
+        }
+        else
+        {
+          lastError = p;
+        }
+      }
+      else
+      {
+        lastError = p;
+      }
+    }
+    else
+    {
+      lastError = p;
+    }
+
+    delay(110);
   }
 
-
-  if (
-    p == FINGERPRINT_OK
-  )
+  if (matched)
   {
-    uint16_t fingerprintID =
-      finger.fingerID;
+    uint16_t fingerprintID = bestID;
+    uint16_t confidence = bestConfidence;
+    finger.fingerID = bestID;
+    finger.confidence = bestConfidence;
 
-    uint16_t confidence =
-      finger.confidence;
+    playAudio(1);
 
     Serial.print("[R307] ID: ");
     Serial.print(fingerprintID);
@@ -2526,38 +2595,11 @@ void searchFingerprint()
     Serial.print(minMatchScore);
     Serial.println(")");
 
-    // =================================================
-    // MANUAL MATCH SCORE CHECK
-    // =================================================
-    // R307 can return a candidate ID with a low score.
-    // Reject it manually if confidence is below the
-    // threshold configured at the top of this file.
-    if (confidence < minMatchScore)
-    {
-      logDiag("[REJECT]", "Candidate ID #" + String(fingerprintID) + " | Confidence: " + String(confidence) + " < " + String(minMatchScore) + " (Score Too Low)");
-      Serial.print("[ACCESS] MATCH SCORE TOO LOW: ");
-      Serial.print(confidence);
-      Serial.print(" < ");
-      Serial.println(minMatchScore);
-
-      // Low score = NOT FOUND.
-      showDenied(FINGERPRINT_NOT_FOUND_DELAY);
-      return;
-    }
-
-
-    // =================================================
-    // Check local JSON authorization
-    // =================================================
-
     DBG("[SCAN] Calling isFingerprintAllowed()");
-    bool allowed =
-      isFingerprintAllowed(fingerprintID);
+    bool allowed = isFingerprintAllowed(fingerprintID);
     DBG_PRINT("[SCAN] isFingerprintAllowed = ");
     DBG(allowed ? "TRUE" : "FALSE");
 
-    // Store lightweight scan event.
-    DBG("[SCAN] Setting scan display state");
     displayFingerprintID = fingerprintID;
     displayAllowed = allowed;
     lastScanFingerprintID = fingerprintID;
@@ -2567,57 +2609,44 @@ void searchFingerprint()
     DBG_PRINT("[SCAN] scanSequence = ");
     DBG(scanSequence);
 
-    // Start a non-blocking 5-second result window.
-    // Python can replace this with the full member display.
     memberDisplayActive = true;
     memberDisplayUntil = millis() + FINGERPRINT_KNOWN_RESULT_DELAY;
-    DBG("[SCAN] 5-second display timer STARTED");
-
-    // The Python software can now poll /last_scan.
-    // Full member information is sent back temporarily
-    // through /display_member and is never persisted on ESP32.
 
     if (allowed)
     {
       logDiag("[ALLOWED]", "Match ID #" + String(fingerprintID) + " | Confidence: " + String(confidence) + " >= " + String(minMatchScore) + " -> ACCESS GRANTED");
       Serial.println("[ACCESS] ALLOWED");
+      showGranted();
     }
     else
     {
       logDiag("[DENIED]", "Match ID #" + String(fingerprintID) + " | Confidence: " + String(confidence) + " -> SUBSCRIPTION EXPIRED");
       Serial.println("[ACCESS] DENIED");
-    }
-
-    // Keep the existing local access result visible until
-    // Python sends the temporary member information.
-    DBG("[SCAN] Calling local access display");
-    if (allowed)
-    {
-      showGranted();
-    }
-    else
-    {
       showExpired(FINGERPRINT_KNOWN_RESULT_DELAY);
     }
-    DBG("[SCAN] local access display DONE");
-  }
-  else if (p == FINGERPRINT_NOTFOUND)
-  {
-    logDiag("[NOT_FOUND]", "No match found in fingerprint database");
-    DBG("[SCAN] FINGERPRINT NOT FOUND");
-    Serial.println("[ACCESS] FINGERPRINT NOT FOUND (No match in database)");
-
-    DBG("[SCAN] Calling showDenied()");
-    showDenied(FINGERPRINT_NOT_FOUND_DELAY);
-    DBG("[SCAN] showDenied() DONE");
   }
   else
   {
-    logDiag("[ERROR]", "Finger search failed (error code " + String(p) + ")");
+    if (sawCandidate)
+    {
+      logDiag("[REJECT]", "Candidate ID #" + String(bestID) + " | Best Confidence: " + String(bestConfidence) + " < " + String(minMatchScore) + " (Score Too Low)");
+      Serial.print("[ACCESS] MATCH SCORE TOO LOW: ");
+      Serial.print(bestConfidence);
+      Serial.print(" < ");
+      Serial.println(minMatchScore);
+    }
+    else if (lastError == FINGERPRINT_NOTFOUND)
+    {
+      logDiag("[NOT_FOUND]", "No match found in fingerprint database (5 frames checked)");
+      Serial.println("[ACCESS] FINGERPRINT NOT FOUND (No match in database)");
+    }
+    else
+    {
+      logDiag("[ERROR]", "Finger scan/search failed after 5 frames (code " + String(lastError) + ")");
+    }
+    playAudio(3);
     showDenied(FINGERPRINT_NOT_FOUND_DELAY);
   }
-
-
 }
 // =====================================================
 // SERIAL COMMANDS
@@ -2883,10 +2912,15 @@ void startAsyncEnrollment(int id, const String &memberID)
   asyncEnrollSecondAttempts = 0;
   asyncEnrollMismatchRetries = 0;
   asyncEnrollCycleRetries = 0;
+  asyncEnrollNoFingerCount = 0;
+  asyncEnrollLastLiftPoll = 0;
   asyncEnrollError = "";
   asyncEnrollState = ENROLL_WAIT_FIRST;
   asyncEnrollStateStarted = millis();
   searchMode = false;
+
+  flushFingerSerial();
+  finger.setSecurityLevel(R307_SECURITY_LEVEL);
 
   memberDisplayActive = false;
   displayName = "";
@@ -2907,7 +2941,7 @@ void startAsyncEnrollment(int id, const String &memberID)
   clearDynamicArea();
   setStatus("ENROLL [1/2]", TFT_CYAN);
   setMessage("Place Finger Firmly");
-  Serial.println("[ENROLL] ASYNC START (2-Step Lenient Engine)");
+  Serial.println("[ENROLL] ASYNC START (2-Step Precision Engine)");
   Serial.print("[ENROLL] Member ID: "); Serial.println(memberID);
   Serial.print("[ENROLL] Fingerprint ID: "); Serial.println(id);
 }
@@ -2945,30 +2979,49 @@ void processAsyncEnrollment()
   switch (asyncEnrollState)
   {
     case ENROLL_WAIT_FIRST:
+      flushFingerSerial();
       p = finger.getImage();
       if (p == FINGERPRINT_OK)
       {
-        // Let fingertip settle flat before converting to avoid partial edge templates
-        delay(150);
-        p = finger.getImage();
-        if (p != FINGERPRINT_OK)
+        setStatus("HOLD STILL", TFT_YELLOW);
+        setMessage("Keep Finger Flat...");
+        delay(320);
+
+        bool sample1Ok = false;
+        for (uint8_t frame = 0; frame < 4; frame++)
         {
-          break;
+          server.handleClient();
+          updateManualGateButton();
+          flushFingerSerial();
+          p = finger.getImage();
+          if (p == FINGERPRINT_OK)
+          {
+            p = finger.image2Tz(1);
+            if (p == FINGERPRINT_OK)
+            {
+              sample1Ok = true;
+              break;
+            }
+          }
+          delay(100);
         }
-        p = finger.image2Tz(1);
-        if (p == FINGERPRINT_OK)
+
+        if (sample1Ok)
         {
-          Serial.println("[ENROLL] SAMPLE 1 OK: Image captured and converted");
+          Serial.println("[ENROLL] SAMPLE 1 OK: Flat image captured into Buffer 1");
           playAudio(1);
           setStatus("STEP [1/2] OK", TFT_GREEN);
           setMessage("Lift Finger Now");
+          asyncEnrollNoFingerCount = 0;
+          asyncEnrollLastLiftPoll = millis();
           asyncEnrollState = ENROLL_REMOVE_FIRST;
           asyncEnrollStateStarted = millis();
         }
         else
         {
           Serial.println("[ENROLL] SAMPLE 1 ERROR: Feature extraction failed - reposition finger");
-          delay(100);
+          setStatus("ENROLL [1/2]", TFT_CYAN);
+          setMessage("Place Finger Firmly");
         }
       }
       else if (elapsed >= ASYNC_FIRST_TIMEOUT)
@@ -2977,152 +3030,155 @@ void processAsyncEnrollment()
         setStatus("FAILED", TFT_RED);
         setMessage("Enrollment Failed");
         finishAsyncEnrollment(false, false, "first_scan_timeout");
-        delay(1000);
-        showReady();
+        memberDisplayActive = true;
+        memberDisplayUntil = millis() + 1500;
       }
       break;
 
     case ENROLL_REMOVE_FIRST:
-      p = finger.getImage();
-      if (p == FINGERPRINT_NOFINGER)
+      if (millis() - asyncEnrollLastLiftPoll >= 80)
       {
-        // Debounce removal so sample 2 never captures the lifting edge
-        delay(250);
-        if (finger.getImage() != FINGERPRINT_NOFINGER)
+        asyncEnrollLastLiftPoll = millis();
+        p = finger.getImage();
+        if (p == FINGERPRINT_NOFINGER)
         {
-          break;
+          asyncEnrollNoFingerCount++;
+          if (asyncEnrollNoFingerCount >= 3)
+          {
+            Serial.println("[ENROLL] FINGER REMOVED: Ready for sample 2");
+            setStatus("ENROLL [2/2]", TFT_CYAN);
+            setMessage("Place Same Finger");
+            asyncEnrollNoFingerCount = 0;
+            asyncEnrollState = ENROLL_WAIT_SECOND;
+            asyncEnrollStateStarted = millis();
+          }
         }
-        Serial.println("[ENROLL] FINGER REMOVED: Ready for sample 2");
-        setStatus("ENROLL [2/2]", TFT_CYAN);
-        setMessage("Place Same Finger");
-        asyncEnrollState = ENROLL_WAIT_SECOND;
-        asyncEnrollStateStarted = millis();
+        else
+        {
+          asyncEnrollNoFingerCount = 0;
+        }
       }
-      else if (elapsed >= ASYNC_REMOVE_TIMEOUT)
+      if (elapsed >= ASYNC_REMOVE_TIMEOUT && asyncEnrollState == ENROLL_REMOVE_FIRST)
       {
         Serial.println("[ENROLL] TIMEOUT: Finger not lifted");
         setStatus("FAILED", TFT_RED);
         setMessage("Enrollment Failed");
         finishAsyncEnrollment(false, false, "remove_finger_timeout");
-        delay(1000);
-        showReady();
+        memberDisplayActive = true;
+        memberDisplayUntil = millis() + 1500;
       }
       break;
 
     case ENROLL_RETRY_REMOVE:
-      p = finger.getImage();
-      if (p == FINGERPRINT_NOFINGER)
+      if (millis() - asyncEnrollLastLiftPoll >= 80)
       {
-        delay(250);
-        if (finger.getImage() != FINGERPRINT_NOFINGER)
+        asyncEnrollLastLiftPoll = millis();
+        p = finger.getImage();
+        if (p == FINGERPRINT_NOFINGER)
         {
-          break;
+          asyncEnrollNoFingerCount++;
+          if (asyncEnrollNoFingerCount >= 3)
+          {
+            Serial.println("[ENROLL] FINGER REMOVED: Restarting cleanly from sample 1");
+            setStatus("ENROLL [1/2]", TFT_YELLOW);
+            setMessage("Retry From Step 1");
+            asyncEnrollNoFingerCount = 0;
+            asyncEnrollState = ENROLL_WAIT_FIRST;
+            asyncEnrollStateStarted = millis();
+          }
         }
-        Serial.println("[ENROLL] FINGER REMOVED: Restarting cleanly from sample 1");
-        setStatus("ENROLL [1/2]", TFT_YELLOW);
-        setMessage("Retry From Step 1");
-        asyncEnrollState = ENROLL_WAIT_FIRST;
-        asyncEnrollStateStarted = millis();
+        else
+        {
+          asyncEnrollNoFingerCount = 0;
+        }
       }
-      else if (elapsed >= ASYNC_REMOVE_TIMEOUT)
+      if (elapsed >= ASYNC_REMOVE_TIMEOUT && asyncEnrollState == ENROLL_RETRY_REMOVE)
       {
         Serial.println("[ENROLL] TIMEOUT: Finger not lifted on cycle retry");
         setStatus("FAILED", TFT_RED);
         setMessage("Enrollment Failed");
         finishAsyncEnrollment(false, false, "remove_finger_timeout");
-        delay(1000);
-        showReady();
+        memberDisplayActive = true;
+        memberDisplayUntil = millis() + 1500;
       }
       break;
 
     case ENROLL_WAIT_SECOND:
+      flushFingerSerial();
       p = finger.getImage();
       if (p == FINGERPRINT_OK)
       {
-        // Let fingertip settle flat before converting sample 2
-        delay(150);
-        p = finger.getImage();
-        if (p != FINGERPRINT_OK)
+        setStatus("HOLD STILL", TFT_YELLOW);
+        setMessage("Keep Finger Flat...");
+        delay(320);
+
+        bool matched = false;
+        bool lastTz2Ok = false;
+
+        // Try up to 3 in-place frames WITHOUT calling playAudio() before createModel()
+        for (uint8_t frame = 0; frame < 3; frame++)
         {
-          break;
-        }
-        p = finger.image2Tz(2);
-        if (p == FINGERPRINT_OK)
-        {
-          Serial.println("[ENROLL] SAMPLE 2 OK: Checking model match");
-          playAudio(1);
-          p = finger.createModel();
+          server.handleClient();
+          updateManualGateButton();
+          flushFingerSerial();
+          p = finger.getImage();
           if (p == FINGERPRINT_OK)
           {
-            Serial.println("[ENROLL] Match on sample 2! Saving template model");
-            setStatus("SAVING", TFT_CYAN);
-            setMessage("Saving To Sensor...");
-            asyncEnrollState = ENROLL_SAVE;
-            asyncEnrollStateStarted = millis();
-          }
-          else
-          {
-            asyncEnrollMismatchRetries++;
-            Serial.print("[ENROLL] Mismatch attempt ");
-            Serial.print(asyncEnrollMismatchRetries);
-            Serial.println("/3 (retrying)");
-            if (asyncEnrollMismatchRetries < 3)
+            p = finger.image2Tz(2);
+            if (p == FINGERPRINT_OK)
             {
-              setStatus("MISMATCH", TFT_YELLOW);
-              setMessage("Lift Finger Then Place");
-              asyncEnrollState = ENROLL_REMOVE_FIRST;
-              asyncEnrollStateStarted = millis();
-            }
-            else if (asyncEnrollCycleRetries < 2)
-            {
-              asyncEnrollCycleRetries++;
-              asyncEnrollMismatchRetries = 0;
-              Serial.print("[ENROLL] Restarting from sample 1 (cycle ");
-              Serial.print(asyncEnrollCycleRetries);
-              Serial.println("/2)");
-              setStatus("MISMATCH", TFT_YELLOW);
-              setMessage("Lift Finger - Retry Step 1");
-              asyncEnrollState = ENROLL_RETRY_REMOVE;
-              asyncEnrollStateStarted = millis();
-            }
-            else
-            {
-              Serial.println("[ENROLL] ERROR: Prints do not match after full cycle retries");
-              setStatus("FAILED", TFT_RED);
-              setMessage("Enrollment Failed");
-              finishAsyncEnrollment(false, false, "template_mismatch");
-              delay(1500);
-              showReady();
+              lastTz2Ok = true;
+              p = finger.createModel();
+              if (p == FINGERPRINT_OK)
+              {
+                matched = true;
+                break;
+              }
             }
           }
+          delay(120);
+        }
+
+        if (matched)
+        {
+          Serial.println("[ENROLL] Match on sample 2! Saving template model");
+          playAudio(1);
+          setStatus("SAVING", TFT_CYAN);
+          setMessage("Saving To Sensor...");
+          asyncEnrollState = ENROLL_SAVE;
+          asyncEnrollStateStarted = millis();
         }
         else
         {
-          // Extraction on sample 2 failed, allow retry or clean restart from sample 1
           asyncEnrollMismatchRetries++;
-          if (asyncEnrollMismatchRetries < 3)
+          Serial.print("[ENROLL] Mismatch attempt ");
+          Serial.print(asyncEnrollMismatchRetries);
+          Serial.println("/8");
+          if (asyncEnrollMismatchRetries < 8)
           {
-            setStatus("MISMATCH", TFT_YELLOW);
-            setMessage("Lift Finger Then Place");
+            // If Buffer 1 was slightly partial/tilted, refresh Buffer 1 every 2nd mismatch with the latest crisp capture
+            if ((asyncEnrollMismatchRetries % 2 == 0) && lastTz2Ok)
+            {
+              if (finger.image2Tz(1) == FINGERPRINT_OK)
+              {
+                Serial.println("[ENROLL] Refreshed Buffer 1 with fresh flat capture");
+              }
+            }
+            asyncEnrollNoFingerCount = 0;
+            asyncEnrollLastLiftPoll = millis();
+            setStatus("RETRY [2/2]", TFT_YELLOW);
+            setMessage("Lift & Place Again");
             asyncEnrollState = ENROLL_REMOVE_FIRST;
-            asyncEnrollStateStarted = millis();
-          }
-          else if (asyncEnrollCycleRetries < 2)
-          {
-            asyncEnrollCycleRetries++;
-            asyncEnrollMismatchRetries = 0;
-            setStatus("MISMATCH", TFT_YELLOW);
-            setMessage("Lift Finger - Retry Step 1");
-            asyncEnrollState = ENROLL_RETRY_REMOVE;
             asyncEnrollStateStarted = millis();
           }
           else
           {
+            Serial.println("[ENROLL] ERROR: Prints do not match after 8 attempts");
             setStatus("FAILED", TFT_RED);
             setMessage("Enrollment Failed");
-            finishAsyncEnrollment(false, false, "second_scan_failed");
-            delay(1500);
-            showReady();
+            finishAsyncEnrollment(false, false, lastTz2Ok ? "template_mismatch" : "second_scan_failed");
+            memberDisplayActive = true;
+            memberDisplayUntil = millis() + 2000;
           }
         }
       }
@@ -3132,33 +3188,34 @@ void processAsyncEnrollment()
         setStatus("FAILED", TFT_RED);
         setMessage("Enrollment Failed");
         finishAsyncEnrollment(false, false, "second_scan_timeout");
-        delay(1000);
-        showReady();
+        memberDisplayActive = true;
+        memberDisplayUntil = millis() + 1500;
       }
       break;
 
     case ENROLL_SAVE:
       p = finger.storeModel(asyncEnrollFingerprintID);
+      if (p != FINGERPRINT_OK)
+      {
+        delay(100);
+        p = finger.storeModel(asyncEnrollFingerprintID);
+      }
       if (p == FINGERPRINT_OK)
       {
         Serial.print("[ENROLL] SUCCESS: Saved as ID #"); Serial.println(asyncEnrollFingerprintID);
         logDiag("[ENROLL]", "Fingerprint enrolled successfully as ID #" + String(asyncEnrollFingerprintID));
         playAudio(2);
-        setStatus("SUCCESS", TFT_GREEN);
-        setMessage("Enrollment Complete");
         finishAsyncEnrollment(true, false, "");
-        delay(2000);
-        showReady();
+        memberDisplayActive = true;
+        memberDisplayUntil = millis() + 2000;
       }
       else
       {
         Serial.print("[ENROLL] ERROR: Failed to store template (code "); Serial.print(p); Serial.println(")");
         logDiag("[ERROR]", "Failed to store fingerprint model (code " + String(p) + ")");
-        setStatus("FAILED", TFT_RED);
-        setMessage("Enrollment Failed");
         finishAsyncEnrollment(false, false, "save_failed");
-        delay(1500);
-        showReady();
+        memberDisplayActive = true;
+        memberDisplayUntil = millis() + 2000;
       }
       break;
 
